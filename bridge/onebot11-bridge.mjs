@@ -16,6 +16,7 @@ import { createHash, createHmac, randomUUID } from 'node:crypto'
 import { readFileSync, writeFileSync, existsSync, appendFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import path from 'node:path'
+import { homedir } from 'node:os'
 
 // ── 配置 ────────────────────────────────────────────────────────────────
 const NL = String.fromCharCode(10)
@@ -25,10 +26,10 @@ const DEFAULT_CONFIG = {
   onebotHttp: 'http://127.0.0.1:3000',      // OneBot11 HTTP（发消息）
   onebotWs: 'ws://127.0.0.1:3001',          // OneBot11 正向 WebSocket（收事件）
   bridgeSessionId: '',                      // 空 = 启动时自动创建桥接会话
-  bridgeCwd: 'C:/dafeiyu/Documents',             // 桥接会话的工作目录
-  credentialsFile: 'C:/Users/<you>/.dsh/.credentials.yaml', // 铸造 Cookie 的密钥来源
-  qqOwners: ['10001'],                 // 牢大 QQ 号（私聊必转）
-  botQq: '10002',                      // 机器鱼号（判断群里 @鱼）
+  bridgeCwd: '.',                            // 桥接会话的工作目录（相对=桥所在目录）
+  credentialsFile: path.join(homedir(), '.dsh', '.credentials.yaml'), // 铸造 Cookie 的密钥来源
+  qqOwners: [],                             // 牢大 QQ 号列表（私聊必转；空=不转发）
+  botQq: '',                                // 机器鱼号（判断群里 @鱼；空=不处理@）
   forwardPrivate: true,
   forwardGroupAtMe: true,
   replyToPrivate: true,

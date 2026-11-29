@@ -4,7 +4,7 @@
 
 - LLBot（LuckyLilliaBot）负责 QQ 协议层：稳定登录、免反复扫码、常驻不掉线 —— 专门说话的那条鱼。
 - DSH（DeepSeek Harness）负责 AI 干活：收到 QQ 消息后出结果 —— 专门工作的那条鱼。
-- OneBot11 桥（本项目 bridge 插件）在两者之间时刻传话。
+- OneBot11 桥（本项目 bridge，独立 node 进程）在两者之间时刻传话。
 
 ## 它解决了什么
 
@@ -20,7 +20,7 @@
        |  (nt-protocol, direct + 签名服务)
     LLBot (LuckyLillia.exe --plugin nt-protocol --plugin onebot11)
        |  OneBot11 HTTP :3000 / WS :3001
-    DSH 桥插件 (bridge)  <-- 消息双向流转
+    DSH 桥 (bridge/onebot11-bridge.mjs, 独立 node 进程)  <-- 消息双向流转
        |
     DSH 会话（AI 干活）
 
@@ -32,7 +32,7 @@
 | @luckylillia-dev/plugin-nt-protocol | LLBot 的 QQ 协议插件（direct 模式需签名服务 token） | GPL-2.0 |
 | @luckylillia-dev/plugin-onebot11 | LLBot 的 OneBot11 适配器 | GPL-2.0 |
 | scripts/ | 本项目：无窗口常驻守护 + 计划任务注册 | MIT |
-| bridge/ | 本项目：DSH 桥插件（收 OneBot11 -> 投 DSH 会话 -> 回发 QQ） | MIT |
+| bridge/ | 本项目：DSH 桥（独立 node 进程，收 OneBot11 -> 投 DSH 会话 -> 回发 QQ，DSH 重启自愈重连） | MIT |
 
 ## 快速开始
 
@@ -42,17 +42,21 @@
 ### 2. 无窗口守护
 编辑 scripts/start-llbot.ps1 顶部 llbotExe 指向你的 LuckyLillia.exe，然后：
 
-    powershell -ExecutionPolicy Bypass -File scripts/install-task.ps1
+    powershell -ExecutionPolicy Bypass -File scripts/install-llbot-task.ps1
 
-install-task.ps1 会注册一个「登录触发、无窗口」的计划任务，替代旧式定时重拉。
+install-llbot-task.ps1 会注册一个「登录触发、无窗口」的 LLBot 守护计划任务，替代旧式定时重拉。
 
 ### 3. QQ 登录（一次性）
 - nt-protocol 配置 mode: direct、signCDN: china、autoLoginUin: 机器鱼QQ号。
 - 到签名服务 auth.luckylillia.com 注册拿 Auth Token（GitHub 登录 -> 填用途 -> 审核）。
 - 在 LLBot WebUI（默认 http://127.0.0.1:3080）录入 token，或写入 plugin-data/.../auth_token.txt。
 
-### 4. OneBot11 桥
-onebot11 插件 config.connect 开 HTTP :3000 与 WS :3001；DSH 侧装 bridge 插件对接。
+### 4. OneBot11 桥（本项目核心）
+1. onebot11 插件 config.connect 开 HTTP :3000 与 WS :3001。
+2. 复制 bridge/config.example.json 为 bridge/config.json，填 dshBase / qqOwners / botQq 等（dshBase 留空会自动发现 DSH 端口）。
+3. 注册桥守护任务（登录触发一次，桥自带自愈重连，无需定时重拉）：
+
+    powershell -ExecutionPolicy Bypass -File scripts/install-bridge-task.ps1
 
 ## 隐私
 仓库不含任何账号、QQ 号、密钥、token 或本机绝对路径。部署时改 scripts/start-llbot.ps1 里的路径为你自己的。
