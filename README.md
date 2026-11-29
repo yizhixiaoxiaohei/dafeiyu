@@ -58,6 +58,16 @@ install-llbot-task.ps1 会注册一个「登录触发、无窗口」的 LLBot �
 
     powershell -ExecutionPolicy Bypass -File scripts/install-bridge-task.ps1
 
+## 测试（无需 QQ）
+
+没登录 QQ 也能验证桥的全闭环（QQ -> DSH -> QQ）：
+
+    # 桥已在跑的前提下，另开一个终端：
+    node bridge/test/mock-onebot.mjs
+
+mock 会在 127.0.0.1:3000/:3001 起一个假 OneBot11，向每个 WS 连接推一条「桥测试」私聊，
+若桥闭环成功会打印「✅ 桥闭环成功」并在 HTTP 侧捕获 /send_private_msg 回发（大肥鱼回复「桥通了」）。
+
 ## 隐私
 仓库不含任何账号、QQ 号、密钥、token 或本机绝对路径。部署时改 scripts/start-llbot.ps1 里的路径为你自己的。
 
