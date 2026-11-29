@@ -1,0 +1,8 @@
+# 本机/个人数据，绝不入库
+data/
+plugin-data/
+instances/
+auth_token.txt
+webui_token.txt
+*.log
+.DS_Store
