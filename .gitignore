@@ -14,3 +14,7 @@ config.json
 %SystemDrive%
 *.db
 *.ver0x*
+
+# 运行时日志
+bridge.out.log
+*.log

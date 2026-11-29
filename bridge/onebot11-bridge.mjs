@@ -1,17 +1,19 @@
-// qfish-link.mjs — QQ 大肥鱼 ↔ DSH 大肥鱼 直通桥（零依赖，node 24+）
+// onebot11-bridge.mjs — QQ 大肥鱼 ↔ DSH 大肥鱼 直通桥（零依赖，node 24+）
 //
 // 通道（全部实测）：
-//   1. QQ → DSH：轮询 Coopanion /api/events，过滤牢大私聊/atMe 的 qq.message，
-//      经 DSH /api/session/prompt 注入桥接会话。
+//   1. QQ → DSH：WS 连 OneBot11 正向服务端（ws://127.0.0.1:3001），收 message
+//      事件，过滤牢大私聊 / 群里 @机器鱼，经 DSH session/prompt 注入桥接会话。
 //   2. DSH → QQ：WS /api/remote.mux follow 桥接会话，收集 turn/end 的
-//      assistant 文本，经 NapCat OneBot WS 发 send_private_msg / send_group_msg。
+//      assistant 文本，经 OneBot11 HTTP send_private_msg / send_group_msg 发回。
 //   3. DSH 鉴权：用 ~/.dsh/.credentials.yaml 的 browser-session 密钥离线铸造
-//      Cookie（v1.body.signature，HMAC-SHA256），本机 0.2.1-rc.3 实测通过。
+//      Cookie（v1.body.signature，HMAC-SHA256）。
+//   4. 自愈：DSH 重启端口随机 → 桥周期健康检查 + 掉线重发现重连；OneBot WS
+//      断线指数退避重连。常驻一次拉起，无需定时脚本反复重拉。
 //
-// 用法：node qfish-link.mjs [config.json]
+// 用法：node onebot11-bridge.mjs [config.json]
 
 import { createHash, createHmac, randomUUID } from 'node:crypto'
-import { readFileSync, writeFileSync, existsSync } from 'node:fs'
+import { readFileSync, writeFileSync, existsSync, appendFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import path from 'node:path'
 
@@ -42,7 +44,12 @@ function loadConfig() {
   return cfg
 }
 const cfg = loadConfig()
-const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a)
+const LOG_PATH = path.join(import.meta.dirname, 'bridge.out.log')
+const log = (...a) => {
+  const line = new Date().toISOString().slice(11, 19) + ' ' + a.join(' ')
+  console.log(line)
+  try { appendFileSync(LOG_PATH, line + NL) } catch {}
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 // ── DSH：Cookie 铸造 ─────────────────────────────────────────────────────
