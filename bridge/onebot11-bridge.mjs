@@ -188,14 +188,19 @@ const turnCollector = {
 }
 
 const repliedTurns = new Set()
-let muxReconnectDelay = 1000
-function dshFollow(sessionId) {
+let followWs = null
+let followEpoch = 0
+let followBackoff = 1000
+function startFollow(sessionId) {
+  const epoch = ++followEpoch
+  try { followWs?.close() } catch {}
   const url = new URL('/api/remote.mux', cfg.dshBase)
   url.protocol = 'ws:'
   const ws = new WebSocket(url, { headers: { cookie } })
+  followWs = ws
   ws.onopen = () => {
     log(`dsh: mux open, follow ${sessionId.slice(0, 13)}…`)
-    muxReconnectDelay = 1000
+    followBackoff = 1000
     ws.send(JSON.stringify({
       type: 'open', streamId: randomUUID(), endpoint: 'session/follow',
       payload: { args: { request: { address: { kind: 'session', sessionId }, maxMessages: 30 } } },
@@ -217,9 +222,11 @@ function dshFollow(sessionId) {
     } catch (e) { log('mux frame error:', e.message) }
   }
   ws.onclose = () => {
-    log(`dsh: mux closed, reconnect in ${muxReconnectDelay}ms`)
-    setTimeout(() => dshFollow(sessionId), muxReconnectDelay)
-    muxReconnectDelay = Math.min(muxReconnectDelay * 2, 30000)
+    if (epoch !== followEpoch) return  // 已被主动重建，忽略旧连接
+    followWs = null
+    log(`dsh: mux closed, reconnect in ${followBackoff}ms`)
+    setTimeout(() => { reEnsureDsh().finally(() => startFollow(sessionId)) }, followBackoff)
+    followBackoff = Math.min(followBackoff * 2, 30000)
   }
   ws.onerror = () => {}
 }
@@ -285,29 +292,45 @@ function pump() {
     pump()
   })
 }
-// ── 启动 ─────────────────────────────────────────────────────────────────
+// ── 启动 + DSH 连接监督 ──────────────────────────────────────────────────
+async function probeDsh(base) {
+  if (!base) return false
+  try {
+    setCookie(base)
+    const res = await fetch(`${base}/api/session/list`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie },
+      body: JSON.stringify({ type: 'client-request', rpcId: randomUUID(), method: 'session/list', payload: { args: { _request: {} } } }),
+      signal: AbortSignal.timeout(3000),
+    })
+    const j = await res.json()
+    return !!j?.result?.ok
+  } catch { return false }
+}
+function persistDshBase() {
+  try {
+    const saved = JSON.parse(readFileSync(CONFIG_PATH, 'utf8'))
+    saved.dshBase = cfg.dshBase
+    writeFileSync(CONFIG_PATH, JSON.stringify(saved, null, 2))
+  } catch (e) { log('persist dshBase failed:', e.message) }
+}
 async function ensureDshBase() {
-  const probe = async (base) => {
-    if (!base) return false
-    try {
-      setCookie(base)
-      const res = await fetch(`${base}/api/session/list`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', cookie },
-        body: JSON.stringify({ type: 'client-request', rpcId: randomUUID(), method: 'session/list', payload: { args: { _request: {} } } }),
-        signal: AbortSignal.timeout(3000),
-      })
-      const j = await res.json()
-      return !!j?.result?.ok
-    } catch { return false }
-  }
-  if (await probe(cfg.dshBase)) return
+  if (await probeDsh(cfg.dshBase)) return
   if (cfg.dshBase) log(`configured DSH base ${cfg.dshBase} unreachable, rediscovering…`)
   cfg.dshBase = await discoverDshBase()
-  if (!(await probe(cfg.dshBase))) throw new Error(`DSH base ${cfg.dshBase} still unreachable`)
-  const saved = JSON.parse(readFileSync(CONFIG_PATH, 'utf8'))
-  saved.dshBase = cfg.dshBase
-  writeFileSync(CONFIG_PATH, JSON.stringify(saved, null, 2))
+  if (!(await probeDsh(cfg.dshBase))) throw new Error(`DSH base ${cfg.dshBase} still unreachable`)
+  persistDshBase()
+}
+// DSH 重启端口随机：掉线时先重发现再重连，保证「时刻联系」
+async function reEnsureDsh() {
+  if (await probeDsh(cfg.dshBase)) return true
+  log('DSH base ' + cfg.dshBase + ' unreachable, rediscovering…')
+  try {
+    cfg.dshBase = await discoverDshBase()
+    if (!(await probeDsh(cfg.dshBase))) { log('rediscovered base still unreachable'); return false }
+    persistDshBase()
+    return true
+  } catch (e) { log('rediscover failed:', e.message); return false }
 }
 async function main() {
   await ensureDshBase()
@@ -321,7 +344,11 @@ async function main() {
   }
   log('bridge session:', cfg.bridgeSessionId)
   onebotConnect()
-  dshFollow(cfg.bridgeSessionId)
-  setInterval(() => {}, 60000)   // keepalive：保持事件循环（WS 断线重连也靠它兜底）
+  startFollow(cfg.bridgeSessionId)
+  // 周期健康检查：DSH 半开/端口变更时重建 follow
+  setInterval(async () => {
+    if (await probeDsh(cfg.dshBase)) return
+    if (await reEnsureDsh()) startFollow(cfg.bridgeSessionId)
+  }, 60000)
 }
 main().catch((e) => { console.error('fatal:', e); process.exit(1) })

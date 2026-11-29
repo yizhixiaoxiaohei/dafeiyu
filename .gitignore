@@ -9,3 +9,8 @@ webui_token.txt
 # 本地真实配置（含账号/路径）不入库
 bridge/config.json
 config.json
+
+# Windows 缓存误写入（%SystemDrive% 未展开）
+%SystemDrive%
+*.db
+*.ver0x*
