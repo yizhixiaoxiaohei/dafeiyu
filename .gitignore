@@ -6,3 +6,6 @@ auth_token.txt
 webui_token.txt
 *.log
 .DS_Store
+# 本地真实配置（含账号/路径）不入库
+bridge/config.json
+config.json
