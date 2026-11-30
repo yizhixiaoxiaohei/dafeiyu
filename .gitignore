@@ -18,3 +18,8 @@ config.json
 # 运行时日志
 bridge.out.log
 *.log
+
+# 本机工具状态（含认证信息，绝不入库）
+.local/
+*.bak-*
+*.bak-prev
