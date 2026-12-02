@@ -4,7 +4,7 @@
 $ErrorActionPreference = "SilentlyContinue"
 
 # ===== 按你的环境改这里 =====
-$llbotExe = "C:\dafeiyu\Documents\04_项目\大肥鱼QQ\llbot\cli\LuckyLillia.exe"
+$llbotExe = "<LLBOT_DIR>\cli\LuckyLillia.exe"
 $webuiPort = 3080
 # ==========================
 

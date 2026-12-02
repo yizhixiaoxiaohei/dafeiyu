@@ -28,12 +28,16 @@
   "dshPromptSuffix": "\n（这是从 QQ 转来的消息，请直接以中文回复，简洁一点。想发语音条就用 [[语音:要说的话]]，想发表情就用 [[表情:情绪词]]，标记会从正文里剥掉，偶尔用就好。）",
   "voice": {
     "enabled": true,
+    "engine": "sapi",
     "python": "python",
     "voiceId": "zh-CN-XiaoyiNeural",
     "rate": "+8%",
     "maxChars": 220
   },
   "sticker": {
-    "enabled": false
+    "enabled": false,
+    "index": "",
+    "mediaDir": "",
+    "onlyGif": true
   }
 }

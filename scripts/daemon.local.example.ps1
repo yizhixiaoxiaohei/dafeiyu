@@ -1,4 +1,4 @@
-# 复制本文件为 daemon.local.ps1 并填你自己的路径（daemon.local.ps1 不入库，绝不进仓库）。
+﻿# 复制本文件为 daemon.local.ps1 并填你自己的路径（daemon.local.ps1 不入库，绝不进仓库）。
 # daemon.ps1 顶部默认值是占位符；本文件存在时会被 dot-source 覆盖下面的变量。
 # 不需要改的项可以删掉该行，保留 daemon.ps1 的占位默认。
 

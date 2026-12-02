@@ -54,7 +54,7 @@
 
     copy bridge\config.example.json bridge\config.json
 
-填 `qqOwners`（允许唤醒机器人的 QQ 号）、`bridgeCwd`（桥接会话工作目录）、`oneBotWs`（一般留默认 `ws://127.0.0.1:3001`），`dshBase` 留空会自动发现 DSH 端口。`chat`（拟人化出站：去 Markdown/HTML、切气泡、模拟打字停顿）、`voice`（语音条）、`sticker`（表情）都有默认值，按需改。
+填 `qqOwners`（允许唤醒机器人的 QQ 号）、`bridgeCwd`（桥接会话工作目录）、`oneBotWs`（一般留默认 `ws://127.0.0.1:3001`），`dshBase` 留空会自动发现 DSH 端口。`chat`（拟人化出站：去 Markdown/HTML、切气泡、模拟打字停顿）、`voice`（语音条，`engine` 填 `sapi` 用 Windows 离线音色 / `edge` 用在线 edge-tts）、`sticker`（表情，`index` 是表情索引 JSON、`mediaDir` 是表情素材目录、`onlyGif` 只收 gif）都有默认值，按需改。
 
 ### 3. 无窗口守护（推荐）
 
@@ -97,6 +97,13 @@ Windows 自带离线 TTS（SAPI，例如 `Microsoft Huihui Desktop`）负责合�
 
 mock 会在 127.0.0.1:3000/:3001 起一个假 OneBot11，向每个 WS 连接推一条「桥测试」私聊，
 若桥闭环成功会打印「✅ 桥闭环成功」。
+
+## 排障
+
+- **「机器人频繁断链」先分清是「真掉线」还是「探针误报」**：别拿 `get_login_info` 的响应延迟当在线判据——它会穿过协议插件、被签名服务卡顿拖慢。要看真实在线状态，用 `GET http://127.0.0.1:3000/get_status`，返回的 `data.online` 才是协议层在线状态，而且不排队、不卡。
+- **签名服务抖动**：direct 模式依赖 `auth.luckylillia.com` 的签名服务，偶发 HTTP 500（`auth lookup failed`）/ 524 会短暂拖慢协议层，导致一条消息慢几秒——这是外部依赖，不是本桥的问题。可在 LLBot 里把 nt-protocol 的 `signCDN` 在 `cf` / `china` 之间切换试试。
+- **桥不回复**：桥会在 DSH 重启换端口后自己重发现重连（最多探测 60 秒）；`bridge/bridge.log` 现在带日期（`MM-DD HH:mm:ss`），看它比看控制台清楚。
+- **被踢号/双开互踢**：确保只有 LLBot 一个协议端在跑，本机不要再开 NapCat 等其它 OneBot 端连 3001。
 
 ## 隐私
 

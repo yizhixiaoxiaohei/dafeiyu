@@ -6,7 +6,7 @@ $ErrorActionPreference = "SilentlyContinue"
 
 # Resolve the bridge dir relative to this script (repo layout: scripts/ -> ../bridge)
 $bridgeDir = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) "..\bridge"
-$bridgeJs  = Join-Path $bridgeDir "onebot11-bridge.mjs"
+$bridgeJs  = Join-Path $bridgeDir "qfish-link.mjs"
 $bridgeCfg = Join-Path $bridgeDir "config.json"
 
 if (-not (Test-Path $bridgeJs))  { exit 1 }
@@ -14,7 +14,7 @@ if (-not (Test-Path $bridgeCfg)) { exit 1 }
 
 # Already running? Match by command line (prevents a second instance).
 $running = Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" |
-    Where-Object { $_.CommandLine -like "*onebot11-bridge.mjs*" }
+    Where-Object { $_.CommandLine -like "*qfish-link.mjs*" }
 if ($running) { exit 0 }
 
 # Locate node.exe (PATH first; users may ship their own Node).

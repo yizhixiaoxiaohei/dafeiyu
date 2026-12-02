@@ -1,4 +1,4 @@
-# DaFeiYu daemon —— 无窗口常驻守护（单实例）
+﻿# DaFeiYu daemon —— 无窗口常驻守护（单实例）
 # 职责：只在「进程缺失」时拉起 LLBot 与 DSH 桥；不做事就什么都不做（不杀 QQ、不弹窗、不刷日志）。
 # 由 wscript run-hidden.vbs 启动 → 全程无控制台窗口。
 $ErrorActionPreference = 'Continue'
