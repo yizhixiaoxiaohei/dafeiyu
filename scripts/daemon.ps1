@@ -6,13 +6,14 @@ $ErrorActionPreference = 'Continue'
 $log      = 'C:\dafeiyu\Documents\03_日志\dafeiyu-daemon.log'
 $pidFile  = 'C:\dafeiyu\Documents\03_日志\.dafeiyu-daemon.pid'
 $failsFile= 'C:\dafeiyu\Documents\03_日志\.dafeiyu-daemon.fails'
+$offlineFile = 'C:\dafeiyu\Documents\03_日志\.dafeiyu-daemon.offline'
 $llbotDir = 'C:\dafeiyu\Documents\04_项目\大肥鱼QQ\llbot\cli'
 $llbotExe = Join-Path $llbotDir 'LuckyLillia.exe'
 $llbotArgs= '--webui-port 3080 --plugin @luckylillia-dev/plugin-nt-protocol'
 $nodeExe  = 'E:\deepseek\resources\runtime\primary-runtime\dependencies\node\bin\node.exe'
 $bridgeJs = 'C:\dafeiyu\Documents\04_项目\qfish-link\qfish-link.mjs'
 $bridgeDir= 'C:\dafeiyu\Documents\04_项目\qfish-link'
-$deadline = (Get-Date).AddHours(12)   # 守护自身寿命上限，超时退出让登录任务重拉，避免长期泄漏
+$deadline = (Get-Date).AddHours(12)   # 守护自身寿命上限；到期不是退出，而是派生新实例续命（防长时间内存/句柄泄漏）
 
 function L($m) {
     $line = "[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m
@@ -55,6 +56,22 @@ function StartBridge {
         CurrentDirectory = $bridgeDir
     }
     L ("桥拉起 returnValue=$($r.ReturnValue) pid=$($r.ProcessId)")
+}
+
+function RestartLlbot {
+    L "重启 LLBot（QQ 掉线看门狗）"
+    $all = CmdLines
+    $victims = $all | Where-Object {
+        $_.CommandLine -and (
+            $_.CommandLine -like '*LuckyLillia*' -or
+            $_.CommandLine -like '*llbot.js*' -or
+            $_.CommandLine -like '*llbot-core.js*' -or
+            $_.CommandLine -like '*llbot-manager.js*'
+        )
+    }
+    foreach ($v in $victims) { try { Stop-Process -Id $v.ProcessId -Force -ErrorAction SilentlyContinue } catch {} }
+    Start-Sleep -Seconds 5
+    StartLlbot
 }
 
 # ── 单实例 ──
@@ -102,9 +119,42 @@ try {
         # 2) 桥
         $all = CmdLines
         if (-not (BridgeProcs $all)) { StartBridge; Start-Sleep -Seconds 8 }
+        # 3) QQ 在线看门狗：端口开着但协议掉线（签名/DNS 抖动、被踢）时自动重登
+        $all = CmdLines
+        if (LlbotProcs $all) {
+            $online = $null
+            try {
+                $resp = Invoke-WebRequest -UseBasicParsing -TimeoutSec 8 -Uri 'http://127.0.0.1:3000/get_status'
+                $js = $resp.Content | ConvertFrom-Json
+                if ($js.status -eq 'ok' -and $null -ne $js.data) { $online = [bool]$js.data.online }
+            } catch { $online = $null }
+            if ($online -eq $false) {
+                $off = 0
+                if (Test-Path $offlineFile) { [int]::TryParse((Get-Content -LiteralPath $offlineFile -Raw).Trim(), [ref]$off) | Out-Null }
+                $off++
+                Set-Content -LiteralPath $offlineFile -Value $off -Encoding ASCII
+                L "QQ 协议离线（连续 $off 次）"
+                if ($off -ge 3) {
+                    Set-Content -LiteralPath $offlineFile -Value '0' -Encoding ASCII
+                    RestartLlbot
+                    Start-Sleep -Seconds 60
+                }
+            } elseif ($online -eq $true) {
+                if (Test-Path $offlineFile) {
+                    $prev = (Get-Content -LiteralPath $offlineFile -Raw).Trim()
+                    if ($prev -ne '0') { L "QQ 协议恢复在线（之前离线 $prev 次）" }
+                    Set-Content -LiteralPath $offlineFile -Value '0' -Encoding ASCII
+                }
+            }
+        }
         Start-Sleep -Seconds 45
     }
-    L "守护到达寿命上限，退出"
+    # 寿命到期：自续命（派生一个脱离父进程的新实例），避免 12 小时后彻底失守
+    L "守护到达寿命上限，派生新实例续命"
+    Remove-Item -LiteralPath $pidFile -ErrorAction SilentlyContinue
+    $cmd = 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $PSCommandPath
+    $null = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd }
+    Start-Sleep -Seconds 3
 } finally {
     Remove-Item -LiteralPath $pidFile -ErrorAction SilentlyContinue
 }
