@@ -1,4 +1,4 @@
-﻿# 大肥鱼（DaFeiYu）
+# 大肥鱼（DaFeiYu）
 
 一个「一条鱼专门说话、一条鱼专门工作、两者时刻联系」的 QQ 机器人方案：
 
@@ -23,7 +23,7 @@
        |  (nt-protocol, direct + 签名服务)
     LLBot (LuckyLillia.exe --plugin nt-protocol --plugin onebot11)
        |  OneBot11 HTTP :3000 / WS :3001
-    DSH 桥 (bridge/onebot11-bridge.mjs, 独立 node 进程)
+    DSH 桥 (bridge/qfish-link.mjs, 独立 node 进程)
        |  DSH /api/session/prompt  与  /api/remote.mux
     DSH 会话（AI 干活）  →  回复原路返回 QQ
 
@@ -54,11 +54,11 @@
 
     copy bridge\config.example.json bridge\config.json
 
-填 `qqOwners`（允许唤醒机器人的 QQ 号）、`botQq`，`dshBase` 留空会自动发现 DSH 端口。
+填 `qqOwners`（允许唤醒机器人的 QQ 号）、`bridgeCwd`（桥接会话工作目录）、`oneBotWs`（一般留默认 `ws://127.0.0.1:3001`），`dshBase` 留空会自动发现 DSH 端口。`chat`（拟人化出站：去 Markdown/HTML、切气泡、模拟打字停顿）、`voice`（语音条）、`sticker`（表情）都有默认值，按需改。
 
 ### 3. 无窗口守护（推荐）
 
-编辑 `scripts/daemon.ps1` 顶部路径（LLBot 目录、桥路径、node 路径），然后：
+`scripts/daemon.ps1` 顶部默认值是占位符（不含本机绝对路径）。复制 `scripts/daemon.local.example.ps1` 为 `scripts/daemon.local.ps1` 并填你自己的 LLBot 目录、node 路径、日志目录（`daemon.local.ps1` 不入库），然后：
 
     powershell -ExecutionPolicy Bypass -File scripts\install-startup.ps1
 
@@ -100,7 +100,7 @@ mock 会在 127.0.0.1:3000/:3001 起一个假 OneBot11，向每个 WS 连接推�
 
 ## 隐私
 
-仓库不含任何账号、QQ 号、密钥、token 或本机绝对路径。部署时改脚本里的路径为你自己的。
+仓库不含任何账号、QQ 号、密钥、token 或本机绝对路径。本机路径走 `scripts/daemon.local.ps1`（`.gitignore` 排除，不入库）；桥的 `config.json`、DSH 凭据文件同样不入库。
 
 ## 许可
 

@@ -1,19 +1,28 @@
-﻿# DaFeiYu daemon —— 无窗口常驻守护（单实例）
+# DaFeiYu daemon —— 无窗口常驻守护（单实例）
 # 职责：只在「进程缺失」时拉起 LLBot 与 DSH 桥；不做事就什么都不做（不杀 QQ、不弹窗、不刷日志）。
 # 由 wscript run-hidden.vbs 启动 → 全程无控制台窗口。
 $ErrorActionPreference = 'Continue'
 
-$log      = 'C:\dafeiyu\Documents\03_日志\dafeiyu-daemon.log'
-$pidFile  = 'C:\dafeiyu\Documents\03_日志\.dafeiyu-daemon.pid'
-$failsFile= 'C:\dafeiyu\Documents\03_日志\.dafeiyu-daemon.fails'
-$offlineFile = 'C:\dafeiyu\Documents\03_日志\.dafeiyu-daemon.offline'
-$llbotDir = 'C:\dafeiyu\Documents\04_项目\大肥鱼QQ\llbot\cli'
+# ── 路径配置 ──
+# 默认值用占位符（不入库、不含本机绝对路径）。部署时复制 scripts/daemon.local.example.ps1
+# 为 scripts/daemon.local.ps1 并填真实路径；daemon.local.ps1 存在则 dot-source 覆盖下面默认值。
+$repoRoot = $PSScriptRoot
+$log      = Join-Path $repoRoot 'daemon.log'
+$pidFile  = Join-Path $repoRoot '.daemon.pid'
+$failsFile= Join-Path $repoRoot '.daemon.fails'
+$offlineFile = Join-Path $repoRoot '.daemon.offline'
+$llbotDir = '<LLBOT_DIR>\cli'
 $llbotExe = Join-Path $llbotDir 'LuckyLillia.exe'
 $llbotArgs= '--webui-port 3080 --plugin @luckylillia-dev/plugin-nt-protocol'
-$nodeExe  = 'E:\deepseek\resources\runtime\primary-runtime\dependencies\node\bin\node.exe'
-$bridgeJs = 'C:\dafeiyu\Documents\04_项目\qfish-link\qfish-link.mjs'
-$bridgeDir= 'C:\dafeiyu\Documents\04_项目\qfish-link'
+$nodeExe  = '<NODE_EXE>'
+$bridgeJs = Join-Path $repoRoot 'bridge\qfish-link.mjs'
+$bridgeDir= Join-Path $repoRoot 'bridge'
 $deadline = (Get-Date).AddHours(12)   # 守护自身寿命上限；到期不是退出，而是派生新实例续命（防长时间内存/句柄泄漏）
+
+# 本机覆盖（不入库）：存在则 dot-source，覆盖上面默认值
+if (Test-Path (Join-Path $repoRoot 'daemon.local.ps1')) {
+    . (Join-Path $repoRoot 'daemon.local.ps1')
+}
 
 function L($m) {
     $line = "[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m

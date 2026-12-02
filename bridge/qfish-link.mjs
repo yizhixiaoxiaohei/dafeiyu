@@ -13,6 +13,7 @@
 // 用法：node qfish-link.mjs [config.json]
 
 import { createHash, createHmac, randomUUID } from 'node:crypto'
+import { homedir } from 'node:os'
 import { readFileSync, readdirSync, writeFileSync, existsSync, appendFileSync, statSync, renameSync, mkdirSync } from 'node:fs'
 import { execFileSync, spawn } from 'node:child_process'
 import path from 'node:path'
@@ -24,27 +25,37 @@ const DEFAULT_CONFIG = {
   oneBotWs: 'ws://127.0.0.1:3001',
   selfId: 0,                    // 0 = 从 get_login_info 自动取
   bridgeSessionId: '',          // 空 = 启动时自动创建桥接会话
-  bridgeCwd: process.cwd(),           // 桥的工作目录（默认取启动目录）
-  qqOwners: [],                 // 填你自己的 QQ 号（私聊必转），或写进 config.json
+  bridgeCwd: '',                  // 桥接会话工作目录（config.json 里填）
+  qqOwners: [],                   // 允许唤醒机器人的 QQ 号（config.json 里填）
   forwardPrivate: true,         // 转私聊
   forwardGroupAtMe: true,       // 转群里 @鱼 的消息
   replyToPrivate: true,         // DSH 回复发回私聊
   replyToGroup: true,           // DSH 回复发回群里（原群）
   replyPrefix: '',              // DSH 回复加前缀，如 '〔DSH〕'
   maxReplyChars: 1500,          // QQ 单条上限，超出截断
+  // 拟人化出站：去 Markdown/HTML、按语义切成多条气泡、条间按字数模拟打字停顿
+  chat: {
+    enabled: true,
+    sanitize: true,             // 把 **粗体**、`代码`、<p> 等文档格式洗掉
+    maxBubbleChars: 42,         // 单条气泡目标字数（真人 QQ 私聊多在 5~30 字）
+    maxBubbles: 4,              // 一轮最多拆几条；超出部分并进最后一条，不丢内容
+    typingMsPerChar: 90,        // 打字速度估算
+    minDelayMs: 350,
+    maxDelayMs: 2600,
+  },
   dshPromptPrefix: '[QQ 转来] ',
   dshPromptSuffix: '\n（这是从 QQ 转来的消息，请直接以中文回复，简洁一点。想发语音条就用 [[语音:要说的话]]，想发表情就用 [[表情:情绪词]]，标记会从正文里剥掉，偶尔用就好。）',
   voice: {
     enabled: true,
-    python: 'python',            // 仅 engine:'edge' 时需要
+    python: 'python',               // edge-tts 用的 python（config.json 可覆盖）
     voiceId: 'zh-CN-XiaoyiNeural',
     rate: '+8%',
     maxChars: 220,
   },
   sticker: {
     enabled: true,
-    index: '',                   // 可选：表情库索引 json
-    mediaDir: '',                // 可选：表情文件目录
+    index: '',                       // 表情索引 JSON（config.json 里填）
+    mediaDir: '',                    // 表情素材目录（config.json 里填）
     onlyGif: true,
   },
 }
@@ -57,7 +68,11 @@ const cfg = loadConfig()
 const LOG_PATH = path.join(import.meta.dirname, 'bridge.log')
 try { if (existsSync(LOG_PATH) && statSync(LOG_PATH).size > 5 * 1024 * 1024) renameSync(LOG_PATH, LOG_PATH + '.1') } catch {}
 function log(...a) {
-  const line = new Date().toISOString().slice(11, 19) + ' ' + a.map((x) => (typeof x === 'string' ? x : String(x))).join(' ')
+  // 带本地日期：排障时「只有时分秒」分不清是昨天还是今天（2026-12-02 加的）
+  const d = new Date()
+  const p2 = (n) => String(n).padStart(2, '0')
+  const stamp = `${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`
+  const line = stamp + ' ' + a.map((x) => (typeof x === 'string' ? x : String(x))).join(' ')
   try { console.log(line) } catch {}
   try { appendFileSync(LOG_PATH, line + '\n') } catch {}
 }
@@ -65,7 +80,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 // ── DSH：Cookie 铸造 ─────────────────────────────────────────────────────
 function readBrowserSessionSecret() {
-  const s = readFileSync(path.join(homedir(), '.dsh', '.credentials.yaml'), 'utf8')
+  const credPath = process.env.DSH_CREDENTIALS ?? path.join(homedir(), '.dsh', '.credentials.yaml')
+  const s = readFileSync(credPath, 'utf8')
   const m = s.match(/client-connection\/browser-session:[\s\S]*?secret:\s*(\S+)/)
   if (!m) throw new Error('browser-session secret not found in ~/.dsh/.credentials.yaml')
   const decoded = Buffer.from(m[1].replaceAll('-', '+').replaceAll('_', '/'), 'base64')
@@ -135,7 +151,7 @@ async function dshRpc(method, args, argName = ARG_NAMES[method] ?? 'request') {
 }
 
 // ── OneBot v11（LLBot）：一条 WS 既收事件又发 API ─────────────────────────
-const ob = { ws: null, apiSeq: 0, pending: new Map(), selfId: Number(cfg.selfId) || 0 }
+const ob = { ws: null, apiSeq: 0, pending: new Map(), selfId: Number(cfg.selfId) || 0, delay: 3000 }
 const statusPath = path.join(import.meta.dirname, '.bridge-status.json')
 function writeStatus(obj) {
   try { writeFileSync(statusPath, JSON.stringify({ updatedAt: new Date().toISOString(), ...obj }, null, 2)) } catch {}
@@ -145,6 +161,7 @@ function obConnect() {
   ob.ws = ws
   ws.onopen = async () => {
     log('onebot: connected', cfg.oneBotWs)
+    ob.delay = 3000
     try {
       const r = await obCall('get_login_info', {})
       if (r?.data?.user_id) { ob.selfId = r.data.user_id; log('onebot: self', ob.selfId, r.data.nickname) }
@@ -155,8 +172,15 @@ function obConnect() {
     let m; try { m = JSON.parse(ev.data) } catch { return }
     if (m.echo && ob.pending.has(m.echo)) { ob.pending.get(m.echo)(m); ob.pending.delete(m.echo); return }
     if (m.post_type === 'message') handleOneBotMessage(m).catch((e) => log('handle error:', e.message))
+    if (m.post_type === 'notice') handleNotice(m).catch((e) => log('notice error:', e.message))
   }
-  ws.onclose = () => { log('onebot: closed, reconnect in 5s'); ob.ws = null; setTimeout(obConnect, 5000) }
+  ws.onclose = () => {
+    const d = ob.delay
+    log(`onebot: closed, reconnect in ${d}ms`)
+    ob.delay = Math.min(d * 2, 60000)
+    ob.ws = null
+    setTimeout(obConnect, d)
+  }
   ws.onerror = () => {}
 }
 function obCall(action, params, timeoutMs = 15000) {
@@ -340,9 +364,59 @@ function parseMarkers(text) {
 
 // ── 入站消息过滤与转发 ───────────────────────────────────────────────────
 const forwardedIds = new Set()
-function messageText(m) {
+const IMAGE_DIR = path.join(import.meta.dirname, 'qq-images')
+const IMAGE_EXT = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/gif': '.gif', 'image/webp': '.webp' }
+async function downloadInboundImages(segs) {
+  const saved = []
+  for (const s of segs) {
+    if (s?.type !== 'image') continue
+    const d = s.data ?? {}
+    const url = d.url || (/^https?:/i.test(String(d.file ?? '')) ? String(d.file) : '')
+    let buf = null
+    let mime = ''
+    let extHint = ''
+    if (url) {
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(60000) })
+        if (res.ok) {
+          buf = Buffer.from(await res.arrayBuffer())
+          mime = String(res.headers.get('content-type') ?? '').split(';')[0]
+          extHint = url
+        } else log('image download http', res.status)
+      } catch (e) { log('image download failed:', e.message) }
+    }
+    if (!buf) {
+      // 没有 URL 或下载失败 → 让 LLBot 把图片落成本地文件再读
+      try {
+        const r = await obCall('get_image', { file: String(d.file ?? d.file_id ?? '') })
+        const local = r?.data?.file
+        if (local && existsSync(local)) {
+          buf = readFileSync(local)
+          extHint = String(local)
+          mime = String(r?.data?.mime_type ?? '')
+          log('image via get_image', path.basename(local), buf.length + 'B')
+        }
+      } catch (e) { log('get_image fallback failed:', e.message) }
+    }
+    if (!buf) { log('image unavailable, seg keys:', Object.keys(d).join(',').slice(0, 80)); continue }
+    try {
+      mkdirSync(IMAGE_DIR, { recursive: true })
+      const ext = IMAGE_EXT[mime] || (String(extHint).match(/\.(jpe?g|png|gif|webp)(\?|$)/i)?.[0] ?? '').replace(/\?.*$/, '').toLowerCase() || '.jpg'
+      const abs = path.join(IMAGE_DIR, `qq-${Date.now()}-${saved.length}${ext}`)
+      writeFileSync(abs, buf)
+      saved.push(abs)
+      log('image saved', path.basename(abs), buf.length + 'B')
+    } catch (e) {
+      log('image save failed:', e.message)
+    }
+  }
+  return saved
+}
+async function messageContent(m) {
   const segs = Array.isArray(m.message) ? m.message : []
-  return segs.filter((s) => s?.type === 'text').map((s) => s.data?.text ?? '').join('')
+  const text = segs.filter((s) => s?.type === 'text').map((s) => s.data?.text ?? '').join('')
+  const images = await downloadInboundImages(segs)
+  return { text, images }
 }
 function groupAtMe(m) {
   if (m.atme === true) return true
@@ -373,9 +447,50 @@ async function handleOneBotMessage(m) {
   const key = `${target.kind}:${target.id}:${pid}`
   if (pid != null && forwardedIds.has(key)) return
   if (pid != null) forwardedIds.add(key)
-  const text = messageText(m).trim()
-  if (!text) return
-  await promptDsh(text, target, m.sender?.nickname ?? '')
+  const { text, images } = await messageContent(m)
+  const body = text.trim()
+  if (!body && !images.length) return
+  const imgHint = images.length
+    ? images.map((p) => `[图片附件] ${p}`).join('\n') +
+      '\n（牢大发来了图片：先用 read_image 看；如果当前模型不支持看图片，就用 modlens_read_image 拿到文字描述，看完再回复，别凭猜测回答。）'
+    : ''
+  const payload = images.length ? `${body}${body ? '\n' : ''}${imgHint}` : body
+  bufferInbound(target, payload, m.sender?.nickname ?? '')
+}
+
+// ── 戳一戳（poke notice）────────────────────────────────────────────────
+const pokeCooldown = new Map()
+const POKE_REPLIES = [
+  '哼！别戳本鱼的肚子，会漏 token 的！',
+  '呜……戳一下就少一口白饭……',
+  '才、才不是不理你！本鱼在思考人生……',
+  '嘿嘿，戳到肚子了，软吧？',
+  '再戳本鱼就要开始偷吃 token 了哦！',
+  '（被戳得一晃）诶诶诶——稳住稳住！',
+]
+async function qqPoke(userId, groupId) {
+  const params = { user_id: Number(userId) }
+  if (groupId) params.group_id = Number(groupId)
+  try { return await obCall('send_poke', params, 10000) } catch (e) { log('poke failed:', e.message); return null }
+}
+async function handleNotice(m) {
+  if (m.notice_type !== 'notify' || m.sub_type !== 'poke') return
+  const targetId = String(m.target_id ?? '')
+  const fromId = String(m.user_id ?? m.sender_id ?? '')
+  if (!targetId || !ob.selfId || targetId !== String(ob.selfId)) return
+  if (!fromId || fromId === String(ob.selfId)) return
+  const groupId = m.group_id ? String(m.group_id) : ''
+  if (!groupId && !cfg.qqOwners.includes(fromId)) return
+  const now = Date.now()
+  if (now - (pokeCooldown.get(fromId) ?? 0) < 8000) return
+  pokeCooldown.set(fromId, now)
+  log(`poke from ${fromId}${groupId ? ' in group ' + groupId : ''}`)
+  await qqPoke(fromId, groupId)
+  const reply = POKE_REPLIES[Math.floor(Math.random() * POKE_REPLIES.length)]
+  try {
+    if (groupId) await qqSendGroup(groupId, reply)
+    else await qqSendPrivate(fromId, reply)
+  } catch (e) { log('poke reply failed:', e.message) }
 }
 
 // ── DSH：follow + turn 收集 ──────────────────────────────────────────────
@@ -422,73 +537,286 @@ function dshFollow(sessionId) {
       if (v.type === 'snapshot') return
       if (v.type === 'event' && v.event) {
         const done = turnCollector.push(v.event)
-        if (done && done.text && !repliedTurns.has(done.turn)) {
-          repliedTurns.add(done.turn)
-          onDshTurnComplete(done.text).catch((e) => log('reply error:', e.message))
+        if (!done || repliedTurns.has(done.turn)) return
+        if (!done.text) {
+          // 被中断 / 纯工具轮：对应 target 必须出队，否则后续回复会错位到别人
+          clearInflight()
+          const dropped = pendingReplies.shift()
+          log(`dsh turn ${done.turn} ended without text (${done.reason?.kind ?? '?'}) — dropped pending target ${dropped ? dropped.target.kind + ':' + dropped.target.id : 'none'}`)
+          return
         }
+        repliedTurns.add(done.turn)
+        onDshTurnComplete(done.text).catch((e) => log('reply error:', e.message))
       }
     } catch (e) { log('mux frame error:', e.message) }
   }
   ws.onclose = async () => {
     const delay = muxReconnectDelay
     log(`dsh: mux closed, reconnect in ${delay}ms`)
-    muxReconnectDelay = Math.min(muxReconnectDelay * 2, 30000)
+    muxReconnectDelay = Math.min(muxReconnectDelay * 2, 10000)
     await sleep(delay)
-    try {
-      await ensureDshBase()          // DSH 可能换端口，重新探测
-      setCookie(cfg.dshBase)
-    } catch (e) { log('dsh base rediscover failed:', e.message) }
+    // DSH 换端口/重启时，一次探测经常扑空：这里最多找 60 秒再放弃，别把 53 秒的重探间隔带来
+    for (let i = 0; i < 20; i++) {
+      try {
+        await ensureDshBase()
+        setCookie(cfg.dshBase)
+        break
+      } catch (e) {
+        if (i === 0) log('dsh base rediscover failed:', e.message)
+        await sleep(3000)
+      }
+    }
     dshFollow(sessionId)
   }
   ws.onerror = () => {}
 }
 
 // ── DSH 回复 → QQ ────────────────────────────────────────────────────────
+// ── 拟人化出站：洗格式 + 切气泡 + 模拟打字停顿 ──────────────────────────
+const chatOpt = () => ({
+  enabled: true, sanitize: true, maxBubbleChars: 42, maxBubbles: 4,
+  typingMsPerChar: 90, minDelayMs: 350, maxDelayMs: 2600, ...(cfg.chat ?? {}),
+})
+
+// QQ 不渲染 Markdown/HTML，留着就是「一眼 AI」。这里把文档格式还原成人话。
+function sanitizeForIM(text) {
+  let s = String(text ?? '').replace(/\r\n?/g, '\n')
+  s = s.replace(/<br\s*\/?>/gi, '\n')
+  s = s.replace(/<\/(p|div|li|h[1-6]|pre|blockquote|tr)>/gi, '\n')
+  s = s.replace(/<li[^>]*>/gi, '· ')
+  s = s.replace(/<[^>]{1,200}>/g, '')
+  s = s.replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&')
+  s = s.replace(/^[ \t]*#{1,6}[ \t]+/gm, '')
+  s = s.replace(/```[a-zA-Z0-9]*[ \t]*\n?/g, '').replace(/```/g, '')
+  s = s.replace(/\*\*([^*\n]{1,160})\*\*/g, '$1').replace(/__([^_\n]{1,160})__/g, '$1')
+  s = s.replace(/(^|[\s(（【])\*([^*\n]{1,100})\*/g, '$1$2')
+  s = s.replace(/~~([^~\n]{1,120})~~/g, '$1')
+  s = s.replace(/`([^`\n]{1,240})`/g, '$1')
+  s = s.replace(/\[([^\]\n]{1,80})\]\((https?:\/\/[^)\s]+)\)/g, '$1 $2')
+  s = s.replace(/^[ \t]*[-*+][ \t]+/gm, '')
+  s = s.replace(/^[ \t]*>[ \t]?/gm, '')
+  s = s.replace(/[ \t]+$/gm, '').replace(/[ \t]{2,}/g, ' ')
+  s = s.replace(/\n{3,}/g, '\n\n')
+  return s.replace(/^[\s\n]+/, '').trim()
+}
+
+// 不可切分的东西：单独一条的密钥/网址
+const ATOMIC_RE = /^(dsh1\.[\w.-]+|https?:\/\/\S+)$/
+function humanBubbles(text, opt) {
+  const raw = String(text ?? '').trim()
+  if (!raw) return []
+  if (!opt.enabled) return [raw]
+  const max = Math.max(12, opt.maxBubbleChars ?? 42)
+  if (raw.length <= max) return [raw]
+  if (ATOMIC_RE.test(raw) || !/\s/.test(raw)) return [raw]   // 整段就是密钥/链接
+  const pieces = []
+  let buf = ''
+  const flush = () => { if (buf.trim()) { pieces.push(buf.trim()); buf = '' } }
+  for (const s of raw.split(/(?<=[。！？!?…~～])\s*|\n+/).filter((x) => x && x.trim())) {
+    if (!buf) buf = s
+    else if ((buf + s).length <= max) buf += s
+    else { flush(); buf = s }
+  }
+  flush()
+  // 单句超长：先在逗号/分号处断开，实在断不开才硬切；一句能装下就别切碎词
+  const hardMax = Math.round(max * 1.8)
+  const out = []
+  for (const p of pieces) {
+    if (p.length <= hardMax || /https?:\/\/|dsh1\./.test(p)) { out.push(p); continue }
+    let rest = p
+    while (rest.length > hardMax) {
+      let cut = -1
+      for (const sep of ['，', '、', '；', '：', ', ', '; ']) {
+        const i = rest.lastIndexOf(sep, hardMax)
+        if (i > max * 0.5) { cut = i + sep.length; break }
+      }
+      if (cut < 0) cut = hardMax
+      out.push(rest.slice(0, cut).trim())
+      rest = rest.slice(cut).trim()
+    }
+    if (rest) out.push(rest)
+  }
+  if (out.length > (opt.maxBubbles ?? 4)) {
+    const head = out.slice(0, opt.maxBubbles - 1)
+    head.push(out.slice(opt.maxBubbles - 1).join(' '))
+    return head
+  }
+  return out.length ? out : [raw]
+}
+
+function typingDelay(text, opt) {
+  const per = opt.typingMsPerChar ?? 90
+  const base = text.length * per * (0.7 + Math.random() * 0.8)
+  return Math.round(Math.min(opt.maxDelayMs ?? 2600, Math.max(opt.minDelayMs ?? 350, base)))
+}
+
 const pendingReplies = []
+let sendChain = Promise.resolve()           // 一轮多条气泡不许和下一轮交叉
+
+// ── 真人节奏：连发合并 + 单轮串行 + 新消息打断旧轮 ──────────────────────
+// 病根：每条 QQ 消息都单独排一轮 agent，一轮要跑几十秒到几分钟；
+// 用户接着又说，就排成第二轮、第三轮，多轮同时跑 = 像两个人在说话，然后一起砸长文。
+const inboundBuf = new Map()                // key -> { target, parts:[], timer, firstAt }
+const chatInflight = { key: null, startedAt: 0 }
+const chatOpt2 = () => cfg.chat ?? {}
+const debounceMs = () => Math.max(500, Number(chatOpt2().debounceMs) || 2200)
+
+function bufferInbound(target, payload, nick) {
+  const key = `${target.kind}:${target.id}`
+  let e = inboundBuf.get(key)
+  const now = Date.now()
+  if (!e) { e = { target, nick: nick ?? '', parts: [], timer: null, firstAt: now }; inboundBuf.set(key, e) }
+  if (nick) e.nick = nick
+  e.parts.push(payload)
+  if (e.timer) clearTimeout(e.timer)
+  // 只要还在连发就一直顺延，但最多攒 8 秒就先处理，免得一直不回
+  const waited = now - e.firstAt
+  const d = waited > 8000 ? 250 : debounceMs()
+  e.timer = setTimeout(() => { flushInbound(key).catch((er) => log('flush error:', er.message)) }, d)
+  log(`inbound buffered ${key} (${e.parts.length} part, flush in ${d}ms)`)
+}
+
+async function flushInbound(key) {
+  const e = inboundBuf.get(key)
+  if (!e) return
+  inboundBuf.delete(key)
+  if (e.timer) clearTimeout(e.timer)
+  const target = e.target
+  const merged = e.parts.length > 1
+    ? e.parts.map((p, i) => `（连着发的第${i + 1}条）${p}`).join('\n')
+    : e.parts[0]
+  // 上一轮还没说完 → 直接掐掉，改用最新的话重来（真人不会对着空气念完旧的）
+  if (chatInflight.key === key) {
+    const age = Date.now() - chatInflight.startedAt
+    log(`interrupt inflight turn (${age}ms) for ${key}`)
+    chatInflight.key = null
+    try { await dshRpc('session/cancel', { sessionId: cfg.bridgeSessionId }) } catch (er) { log('cancel failed:', er.message) }
+    await sleep(500)
+  }
+  chatInflight.key = key
+  chatInflight.startedAt = Date.now()
+  scheduleAck(key, target)
+  await promptDsh(merged, target, e.nick ?? '')
+}
+
+// 慢任务先垫一句：真人不会让你干等 7 分钟再砸一篇。
+let ackTimer = null
+const ACK_LINES = ['嗯，我看下', '我看一下', '稍等，我看下', '嗯嗯', '等一下哈']
+function scheduleAck(key, target) {
+  clearTimeout(ackTimer)
+  const ms = Number(chatOpt2().ackMs ?? 9000)
+  if (!ms) return
+  ackTimer = setTimeout(() => {
+    if (chatInflight.key !== key) return
+    const line = ACK_LINES[Math.floor(Math.random() * ACK_LINES.length)]
+    log(`ack: ${line} (still working on ${key})`)
+    enqueueSend(() => sendTo(target, [textSeg(line)])).catch((e) => log('ack error:', e.message))
+  }, ms)
+}
+function clearInflight() {
+  chatInflight.key = null
+  chatInflight.startedAt = 0
+  clearTimeout(ackTimer)
+  ackTimer = null
+}
+function enqueueSend(fn) {
+  const p = sendChain.then(fn, fn)
+  sendChain = p.catch(() => {})
+  return p
+}
+
+function sendTo(target, segs) {
+  if (target.kind === 'private') return cfg.replyToPrivate ? qqSendPrivateSegments(target.id, segs) : Promise.resolve()
+  if (target.kind === 'group') return cfg.replyToGroup ? qqSendGroupSegments(target.id, segs) : Promise.resolve()
+  return Promise.resolve()
+}
+
 async function onDshTurnComplete(rawText) {
+  clearInflight()
   const entry = pendingReplies.shift()
   if (!entry) { log('dsh turn complete but no pending QQ target (skip)'); return Promise.resolve() }
   const target = entry.target
-  const { body: parsed, actions } = parseMarkers(rawText)
-  let body = parsed.slice(0, cfg.maxReplyChars)
-  if (cfg.replyPrefix && body) body = cfg.replyPrefix + body
+  return enqueueSend(() => deliverReply(target, rawText))
+}
 
-  const segments = []
-  if (body.trim()) segments.push(textSeg(body))
+async function deliverReply(target, rawText) {
+  const opt = chatOpt()
+  const { body: parsed, actions } = parseMarkers(rawText)
+  const clean = opt.sanitize === false ? String(parsed ?? '').trim() : sanitizeForIM(parsed)
+  const bubbles = humanBubbles(clean, opt)
+  const body = bubbles.join(' / ')
+
+  const extra = []
   for (const act of actions) {
     if (act.kind === 'voice') {
       try {
         const mp3 = await synthVoice(act.value)
-        if (mp3) { segments.push({ type: 'record', data: { file: fileUrl(mp3) } }); log('voice attached', path.basename(mp3)) }
-        else segments.push(textSeg(act.value))
-      } catch (e) { log('tts failed:', e.message); segments.push(textSeg(act.value)) }
+        if (mp3) { extra.push({ type: 'record', data: { file: fileUrl(mp3) } }); log('voice attached', path.basename(mp3)) }
+        else extra.push(textSeg(act.value))
+      } catch (e) { log('tts failed:', e.message); extra.push(textSeg(act.value)) }
     } else if (act.kind === 'sticker') {
       const img = pickSticker(act.value)
-      if (img) { segments.push({ type: 'image', data: { file: fileUrl(img) } }); log('sticker attached', path.basename(img)) }
+      if (img) { extra.push({ type: 'image', data: { file: fileUrl(img) } }); log('sticker attached', path.basename(img)) }
       else {
         const id = pickFace(act.value)
-        segments.push({ type: 'face', data: { id: String(id) } })
+        extra.push({ type: 'face', data: { id: String(id) } })
         log('sticker → QQ face', id)
       }
     }
   }
-  if (!segments.length) segments.push(textSeg('（本鱼刚才想说什么忘了…）'))
 
-  log(`dsh → QQ ${target.kind}:${target.id} (${body.length} chars, ${segments.length} seg)`)
-  writeStatus({ lastReply: { at: new Date().toISOString(), target, chars: body.length, segments: segments.map((s) => s.type) } })
-  if (target.kind === 'private' && cfg.replyToPrivate) return qqSendPrivateSegments(target.id, segments)
-  if (target.kind === 'group' && cfg.replyToGroup) return qqSendGroupSegments(target.id, segments)
+  log(`dsh → QQ ${target.kind}:${target.id} (${body.length} chars, ${bubbles.length} bubble, ${extra.length} extra)`)
+  writeStatus({ lastReply: { at: new Date().toISOString(), target, chars: body.length, bubbles: bubbles.length, segments: [...bubbles.map(() => 'text'), ...extra.map((s) => s.type)] } })
+
+  let sentAny = false
+  for (const b of bubbles) {
+    if (!b.trim()) continue
+    if (sentAny) await sleep(typingDelay(b, opt))   // 上一句「打字」完再发下一句
+    await sendTo(target, [{ ...textSeg(cfg.replyPrefix && !sentAny ? cfg.replyPrefix + b : b) }])
+    sentAny = true
+  }
+  if (extra.length) {
+    if (sentAny) await sleep(500 + Math.random() * 900)
+    await sendTo(target, extra)
+    sentAny = true
+  }
+  if (!sentAny) await sendTo(target, [textSeg('（本鱼刚才想说什么忘了…）')])
 }
 
 async function promptDsh(text, target, nick) {
   const body = cfg.dshPromptPrefix + (nick ? `[${nick}] ` : '') + text + cfg.dshPromptSuffix
-  await dshRpc('session/prompt', {
-    requestId: randomUUID(),
-    sessionId: cfg.bridgeSessionId,
-    mode: 'queue',
-    content: [{ type: 'text', text: body }],
-  })
-  pendingReplies.push({ target })
+  // 先入队再请求：否则极快结束的 turn 会先于 push 触发 shift()，导致回复错位到别人
+  const entry = { target }
+  pendingReplies.push(entry)
+  try {
+    let lastErr = null
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        await dshRpc('session/prompt', {
+          requestId: randomUUID(),
+          sessionId: cfg.bridgeSessionId,
+          mode: 'queue',
+          content: [{ type: 'text', text: body }],
+        })
+        lastErr = null
+        break
+      } catch (e) {
+        lastErr = e
+        log(`session/prompt attempt ${attempt} failed: ${e.message}`)
+        if (attempt < 3) {
+          await sleep(2000 * attempt)
+          // DSH 重启会换端口：重试前先把 base 探一遍，别拿旧端口死磕
+          try { await ensureDshBase(); setCookie(cfg.dshBase) } catch (e2) { log('dsh base recheck failed:', e2.message) }
+        }
+      }
+    }
+    if (lastErr) throw lastErr
+  } catch (e) {
+    const i = pendingReplies.indexOf(entry)
+    if (i >= 0) pendingReplies.splice(i, 1)
+    log(`qq → dsh FAILED, dropped (${target.kind}:${target.id}): ${e.message}`)
+    throw e
+  }
   log(`qq → dsh (${target.kind}:${target.id}) ${text.slice(0, 60).replaceAll('\n', ' ')}…`)
 }
 

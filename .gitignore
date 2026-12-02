@@ -23,3 +23,6 @@ bridge.out.log
 .local/
 *.bak-*
 *.bak-prev
+
+# 本机守护路径覆盖（含真实绝对路径，绝不入库）
+scripts/daemon.local.ps1
