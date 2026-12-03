@@ -11,6 +11,7 @@ $log      = Join-Path $repoRoot 'daemon.log'
 $pidFile  = Join-Path $repoRoot '.daemon.pid'
 $failsFile= Join-Path $repoRoot '.daemon.fails'
 $offlineFile = Join-Path $repoRoot '.daemon.offline'
+$hangFile   = Join-Path $repoRoot '.daemon.hang'
 $llbotDir = '<LLBOT_DIR>\cli'
 $llbotExe = Join-Path $llbotDir 'LuckyLillia.exe'
 $llbotArgs= '--webui-port 3080 --plugin @luckylillia-dev/plugin-nt-protocol'
@@ -137,7 +138,19 @@ try {
                 $js = $resp.Content | ConvertFrom-Json
                 if ($js.status -eq 'ok' -and $null -ne $js.data) { $online = [bool]$js.data.online }
             } catch { $online = $null }
-            if ($online -eq $false) {
+            if ($online -eq $null) {
+                # 请求超时/异常：进程活着但核心不响应 = 卡死信号，计数后重启
+                $hang = 0
+                if (Test-Path $hangFile) { [int]::TryParse((Get-Content -LiteralPath $hangFile -Raw).Trim(), [ref]$hang) | Out-Null }
+                $hang++
+                Set-Content -LiteralPath $hangFile -Value $hang -Encoding ASCII
+                L "get_status 无响应（连续 $hang 次，核心可能卡死）"
+                if ($hang -ge 3) {
+                    Set-Content -LiteralPath $hangFile -Value '0' -Encoding ASCII
+                    RestartLlbot
+                    Start-Sleep -Seconds 60
+                }
+            } elseif ($online -eq $false) {
                 $off = 0
                 if (Test-Path $offlineFile) { [int]::TryParse((Get-Content -LiteralPath $offlineFile -Raw).Trim(), [ref]$off) | Out-Null }
                 $off++
@@ -153,6 +166,11 @@ try {
                     $prev = (Get-Content -LiteralPath $offlineFile -Raw).Trim()
                     if ($prev -ne '0') { L "QQ 协议恢复在线（之前离线 $prev 次）" }
                     Set-Content -LiteralPath $offlineFile -Value '0' -Encoding ASCII
+                }
+                if (Test-Path $hangFile) {
+                    $prevHang = (Get-Content -LiteralPath $hangFile -Raw).Trim()
+                    if ($prevHang -ne '0') { L "核心恢复响应（之前无响应 $prevHang 次）" }
+                    Set-Content -LiteralPath $hangFile -Value '0' -Encoding ASCII
                 }
             }
         }
