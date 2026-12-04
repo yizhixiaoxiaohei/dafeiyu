@@ -16,8 +16,9 @@ $llbotDir = '<LLBOT_DIR>\cli'
 $llbotExe = Join-Path $llbotDir 'LuckyLillia.exe'
 $llbotArgs= '--webui-port 3080 --plugin @luckylillia-dev/plugin-nt-protocol'
 $nodeExe  = '<NODE_EXE>'
-$bridgeJs = Join-Path $repoRoot 'bridge\qfish-link.mjs'
-$bridgeDir= Join-Path $repoRoot 'bridge'
+$bridgeRoot = Split-Path $repoRoot -Parent
+$bridgeJs = Join-Path $bridgeRoot 'bridge\qfish-link.mjs'
+$bridgeDir= Join-Path $bridgeRoot 'bridge'
 $deadline = (Get-Date).AddHours(12)   # 守护自身寿命上限；到期不是退出，而是派生新实例续命（防长时间内存/句柄泄漏）
 
 # 本机覆盖（不入库）：存在则 dot-source，覆盖上面默认值
@@ -51,21 +52,28 @@ function BridgeProcs($all) {
 }
 
 function StartLlbot {
-    $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
-        CommandLine = ('"' + $llbotExe + '" ' + $llbotArgs)
-        CurrentDirectory = $llbotDir
+    # Start-Process 而非 WMI：WMI 版自 2026-12-03 起 Create 返回 9/8；
+    # 无 stdio 时 LLBot 会在 session restore 阶段静默挂死（实测 18:17 卡死无报错）。
+    $outLog = Join-Path $repoRoot 'llbot.out.log'
+    $errLog = Join-Path $repoRoot 'llbot.err.log'
+    try {
+        $p = Start-Process -FilePath $llbotExe -ArgumentList $llbotArgs -WorkingDirectory $llbotDir -RedirectStandardOutput $outLog -RedirectStandardError $errLog -WindowStyle Hidden -PassThru
+        L ("LLBot 拉起(Start-Process) pid=$($p.Id)")
+    } catch {
+        L ("LLBot 拉起失败: " + $_.Exception.Message)
     }
-    L ("LLBot 拉起 returnValue=$($r.ReturnValue) pid=$($r.ProcessId)")
 }
 
 function StartBridge {
-    # 直接由 WMI 创建 node 进程（不经过 cmd 重定向，避免引号/重定向解析问题）。
-    # 桥自身把日志写进 qfish-link/bridge.log，控制台输出不需要。
-    $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
-        CommandLine = ('"' + $nodeExe + '" "' + $bridgeJs + '"')
-        CurrentDirectory = $bridgeDir
+    # 同样改用 Start-Process：WMI Create 现在返回 8（unknown failure），桥一直起不来。
+    $outLog = Join-Path $repoRoot 'bridge.out.log'
+    $errLog = Join-Path $repoRoot 'bridge.err.log'
+    try {
+        $p = Start-Process -FilePath $nodeExe -ArgumentList ('"'+$bridgeJs+'"') -WorkingDirectory $bridgeDir -RedirectStandardOutput $outLog -RedirectStandardError $errLog -WindowStyle Hidden -PassThru
+        L ("桥拉起(Start-Process) pid=$($p.Id)")
+    } catch {
+        L ("桥拉起失败: " + $_.Exception.Message)
     }
-    L ("桥拉起 returnValue=$($r.ReturnValue) pid=$($r.ProcessId)")
 }
 
 function RestartLlbot {
@@ -179,8 +187,18 @@ try {
     # 寿命到期：自续命（派生一个脱离父进程的新实例），避免 12 小时后彻底失守
     L "守护到达寿命上限，派生新实例续命"
     Remove-Item -LiteralPath $pidFile -ErrorAction SilentlyContinue
-    $cmd = 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $PSCommandPath
-    $null = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd }
+    $vbs = Join-Path $repoRoot 'run-hidden.vbs'
+    try {
+        if (Test-Path $vbs) {
+            Start-Process -FilePath 'wscript.exe' -ArgumentList ('"{0}" "{1}"' -f $vbs, $PSCommandPath) -WindowStyle Hidden
+            L "续命：经 run-hidden.vbs 派生新守护"
+        } else {
+            Start-Process -FilePath 'powershell.exe' -ArgumentList ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $PSCommandPath) -WindowStyle Hidden
+            L "续命：直接派生新守护（无 vbs）"
+        }
+    } catch {
+        L ("续命失败: " + $_.Exception.Message)
+    }
     Start-Sleep -Seconds 3
 } finally {
     Remove-Item -LiteralPath $pidFile -ErrorAction SilentlyContinue
