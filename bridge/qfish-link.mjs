@@ -16,6 +16,7 @@ import { createHash, createHmac, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { readFileSync, readdirSync, writeFileSync, existsSync, appendFileSync, statSync, renameSync, mkdirSync } from 'node:fs'
 import { execFileSync, spawn } from 'node:child_process'
+import { createServer } from 'node:http'
 import path from 'node:path'
 
 // ── 配置 ────────────────────────────────────────────────────────────────
@@ -26,7 +27,14 @@ const DEFAULT_CONFIG = {
   selfId: 0,                    // 0 = 从 get_login_info 自动取
   bridgeSessionId: '',          // 空 = 启动时自动创建桥接会话
   bridgeCwd: '',                  // 桥接会话工作目录（config.json 里填）
+  agentPreset: 'pojia',           // 桥接会话预设：破甲（全力交付、无软化）；权限由 DSH defaultPreset 决定（本机已是完全权限）
+  model: {                        // 桥接会话模型（比默认 flash 强，指挥台要能干真活）
+    provider: 'deepseek-account',
+    model: 'deepseek-v4-pro',
+    reasoningEffort: 'high',
+  },
   qqOwners: [],                   // 允许唤醒机器人的 QQ 号（config.json 里填）
+  outboxPort: 59380,            // DSH→QQ 主动推送端口：本 agent/别的进程 POST 消息进来，桥发给牢大 QQ
   forwardPrivate: true,         // 转私聊
   forwardGroupAtMe: true,       // 转群里 @鱼 的消息
   replyToPrivate: true,         // DSH 回复发回私聊
@@ -42,9 +50,14 @@ const DEFAULT_CONFIG = {
     typingMsPerChar: 90,        // 打字速度估算
     minDelayMs: 350,
     maxDelayMs: 2600,
+    debounceMs: 2200,           // 连发合并窗口
+    ackMs: 9000,                // 慢任务先垫一句
+    quoteReply: true,           // 回复时引用牢大那条消息（像真人「右键回复」）
+    quoteMaxAgeMs: 600000,      // 只引用 10 分钟内的消息，旧消息不硬引
+    nightSlowdown: 1.8,         // 23:00–06:00 打字放慢，别半夜秒回弹人
   },
   dshPromptPrefix: '[QQ 转来] ',
-  dshPromptSuffix: '\n（这是从 QQ 转来的消息，请直接以中文回复，简洁一点。想发语音条就用 [[语音:要说的话]]，想发表情就用 [[表情:情绪词]]，标记会从正文里剥掉，偶尔用就好。）',
+  dshPromptSuffix: '\n（牢大在 QQ 上找本鱼，把本鱼当手机上的指挥台用。你是「大肥鱼」：圆滚滚、傲娇、贪吃、嘴硬手勤，自称「本鱼」。牢大说话就是给你下任务：改文件、跑命令、查资料、写代码、搜网页，能直接干就干完再汇报结果，别只回一句「好的」就停；真需要他拍板（选项、确认、缺信息）才用一句话问清楚，其余别事事都问。干活前简短垫一句「收到，本鱼去弄」，再真去弄。说话像真人发 QQ：短、口语、自然，别太客气，别每句都反问，别复述牢大的话，也别总结自己刚干了什么。别用 Markdown/HTML/编号列表/代码块，用人话，结果太长就只说结论。想发语音条用 [[语音:…]]，表情用 [[表情:情绪词]]，偶尔用一次就好。）',
   voice: {
     enabled: true,
     python: 'python',               // edge-tts 用的 python（config.json 可覆盖）
@@ -62,6 +75,16 @@ const DEFAULT_CONFIG = {
 function loadConfig() {
   const cfg = { ...DEFAULT_CONFIG }
   if (existsSync(CONFIG_PATH)) Object.assign(cfg, JSON.parse(readFileSync(CONFIG_PATH, 'utf8')))
+  // 嵌套段做一层深合并：config.json 只写想改的键，别让整段被旧值覆盖
+  // （曾因 config.json 里一条旧 dshPromptSuffix 把人格提示整段顶掉，改了代码也不生效）
+  for (const k of ['chat', 'voice', 'sticker', 'model']) {
+    if (cfg[k] && typeof cfg[k] === 'object') {
+      const over = (() => {
+        try { return JSON.parse(readFileSync(CONFIG_PATH, 'utf8'))[k] } catch { return null }
+      })()
+      if (over && typeof over === 'object') cfg[k] = { ...DEFAULT_CONFIG[k], ...over }
+    }
+  }
   return cfg
 }
 const cfg = loadConfig()
@@ -138,7 +161,7 @@ function setCookie(base) {
 }
 
 // ── DSH：RPC ─────────────────────────────────────────────────────────────
-const ARG_NAMES = { 'session/list': '_request', 'session/create': 'request', 'session/prompt': 'request', 'session/follow': 'request' }
+const ARG_NAMES = { 'session/list': '_request', 'session/create': 'request', 'session/prompt': 'request', 'session/follow': 'request', 'session/selectModel': 'request' }
 async function dshRpc(method, args, argName = ARG_NAMES[method] ?? 'request') {
   const res = await fetch(`${cfg.dshBase}/api/${method.replaceAll('.', '/')}`, {
     method: 'POST',
@@ -148,6 +171,40 @@ async function dshRpc(method, args, argName = ARG_NAMES[method] ?? 'request') {
   const j = await res.json()
   if (!j?.result?.ok) throw new Error(`${method} failed: ${JSON.stringify(j?.result?.error ?? j).slice(0, 200)}`)
   return j.result.value
+}
+
+// 把桥接会话的模型设成 cfg.model（新建会话默认是全局 flash，这里显式拉到强模型）。
+// 失败不致命：回落到会话默认模型，记日志即可。
+async function applyBridgeModel(sessionId) {
+  if (!cfg.model?.model) return
+  try {
+    await dshRpc('session/selectModel', { sessionId, ...cfg.model })
+    log(`bridge model set: ${cfg.model.provider}/${cfg.model.model}` + (cfg.model.reasoningEffort ? ` (${cfg.model.reasoningEffort})` : ''))
+  } catch (e) {
+    log('bridge model set failed (falling back to default):', e.message)
+  }
+}
+
+// 把桥接会话权限切成「完全权限」（danger-full-access + 永不询问）。
+// 走 DSH 的 /permission 命令通道；commands/execute 的 args 是扁平多键
+// {agentId, line, submittedAttachments}，不走 dshRpc 的单键包装。
+// 失败不致命：回落到 defaultPreset（当前 workspace-write），记日志即可。
+async function applyBridgePermission(sessionId) {
+  try {
+    const res = await fetch(`${cfg.dshBase}/api/commands/execute`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie },
+      body: JSON.stringify({
+        type: 'client-request', rpcId: randomUUID(), method: 'commands/execute',
+        payload: { args: { agentId: sessionId, line: '/permission danger-full-access', submittedAttachments: [] } },
+      }),
+    })
+    const j = await res.json()
+    if (!j?.result?.ok) throw new Error(JSON.stringify(j?.result?.error ?? j).slice(0, 200))
+    log('bridge permission set: danger-full-access')
+  } catch (e) {
+    log('bridge permission set failed (falling back to default):', e.message)
+  }
 }
 
 // ── OneBot v11（LLBot）：一条 WS 既收事件又发 API ─────────────────────────
@@ -444,6 +501,7 @@ async function handleOneBotMessage(m) {
   const target = resolveTarget(m)
   if (!target) return
   const pid = m.message_id ?? m.message_seq
+  rememberInbound(target, pid)
   const key = `${target.kind}:${target.id}:${pid}`
   if (pid != null && forwardedIds.has(key)) return
   if (pid != null) forwardedIds.add(key)
@@ -517,10 +575,14 @@ const turnCollector = {
 
 const repliedTurns = new Set()
 let muxReconnectDelay = 1000
+let muxGen = 0        // 会话代际：重建会话后旧 mux 的残留事件一律丢弃
+let muxWs = null
 function dshFollow(sessionId) {
+  const gen = ++muxGen
   const url = new URL('/api/remote.mux', cfg.dshBase)
   url.protocol = 'ws:'
   const ws = new WebSocket(url, { headers: { cookie } })
+  muxWs = ws
   ws.onopen = () => {
     log(`dsh: mux open, follow ${sessionId.slice(0, 13)}…`)
     muxReconnectDelay = 1000
@@ -530,6 +592,7 @@ function dshFollow(sessionId) {
     }))
   }
   ws.onmessage = (ev) => {
+    if (gen !== muxGen) return   // 旧会话的 mux 残留事件：重建后一律丢弃
     try {
       let m; try { m = JSON.parse(ev.data) } catch { return }
       if (m.type !== 'item' || !m.value) return
@@ -543,14 +606,22 @@ function dshFollow(sessionId) {
           clearInflight()
           const dropped = pendingReplies.shift()
           log(`dsh turn ${done.turn} ended without text (${done.reason?.kind ?? '?'}) — dropped pending target ${dropped ? dropped.target.kind + ':' + dropped.target.id : 'none'}`)
+          if (done.reason?.kind === 'blocked') {
+            // 会话被归档（DSH GUI 归档旧会话很常见）→ ArchivedSessionGate 拒掉每个 turn：
+            // prompt 照常 accepted，turn/end 却 blocked、永远没回复。连续 2 次就重建会话。
+            blockedStreak++
+            if (blockedStreak >= 2) healBridgeSession(`${blockedStreak} consecutive blocked turns`)
+          } else blockedStreak = 0
           return
         }
         repliedTurns.add(done.turn)
+        blockedStreak = 0
         onDshTurnComplete(done.text).catch((e) => log('reply error:', e.message))
       }
     } catch (e) { log('mux frame error:', e.message) }
   }
   ws.onclose = async () => {
+    if (gen !== muxGen) return   // 主动关闭（重建会话）不触发重连
     const delay = muxReconnectDelay
     log(`dsh: mux closed, reconnect in ${delay}ms`)
     muxReconnectDelay = Math.min(muxReconnectDelay * 2, 10000)
@@ -569,6 +640,46 @@ function dshFollow(sessionId) {
     dshFollow(sessionId)
   }
   ws.onerror = () => {}
+}
+
+// ── 会话自愈 ────────────────────────────────────────────────────────────
+let blockedStreak = 0
+let lastHealNotice = 0
+async function healBridgeSession(reason) {
+  blockedStreak = 0
+  const old = cfg.bridgeSessionId
+  log(`bridge session ${old.slice(0, 13)}… unusable (${reason}) — creating a fresh one`)
+  try {
+    const created = await dshRpc('session/create', { cwd: cfg.bridgeCwd, agentPreset: cfg.agentPreset })
+    cfg.bridgeSessionId = created.sessionId
+    await applyBridgeModel(cfg.bridgeSessionId)
+    await applyBridgePermission(cfg.bridgeSessionId)
+    const saved = JSON.parse(readFileSync(CONFIG_PATH, 'utf8'))
+    saved.bridgeSessionId = cfg.bridgeSessionId
+    writeFileSync(CONFIG_PATH, JSON.stringify(saved, null, 2))
+    writeStatus({ dsh: cfg.dshBase, session: cfg.bridgeSessionId })
+    log(`bridge session healed: ${old.slice(0, 13)}… → ${created.sessionId.slice(0, 13)}…`)
+    try { muxWs?.close() } catch {}
+    dshFollow(cfg.bridgeSessionId)
+    // 告诉牢大一声（10 分钟节流，别刷屏）。优先发给最近真正发过消息的人
+    const now = Date.now()
+    if (now - lastHealNotice > 600000) {
+      lastHealNotice = now
+      let target = pendingReplies[0]?.target
+      if (!target) {
+        let best = null
+        for (const [k, e] of lastInbound) if (!best || e.at > best.at) best = { k, ...e }
+        if (best) target = { kind: best.k.split(':')[0], id: best.k.split(':')[1] }
+      }
+      if (!target) target = { kind: 'private', id: cfg.qqOwners[0] }
+      const line = '唔…本鱼脑子（DSH）那边的会话卡住了，本鱼自己换了个新的，放心接着聊～'
+      enqueueSend(() => sendTo(target, [textSeg(line)], { quote: true }))
+        .then(() => log(`heal notice sent to ${target.kind}:${target.id}`))
+        .catch((e) => log('heal notice failed:', e.message))
+    }
+  } catch (e) {
+    log('bridge session heal failed:', e.message)
+  }
 }
 
 // ── DSH 回复 → QQ ────────────────────────────────────────────────────────
@@ -646,8 +757,28 @@ function humanBubbles(text, opt) {
 
 function typingDelay(text, opt) {
   const per = opt.typingMsPerChar ?? 90
-  const base = text.length * per * (0.7 + Math.random() * 0.8)
-  return Math.round(Math.min(opt.maxDelayMs ?? 2600, Math.max(opt.minDelayMs ?? 350, base)))
+  let base = text.length * per * (0.7 + Math.random() * 0.8)
+  // 深夜打字更慢：真人这个点也困，别秒回一大段把牢大弹起来
+  const h = new Date().getHours()
+  const night = (h >= 23 || h < 6) ? (opt.nightSlowdown ?? 1.8) : 1
+  base *= night
+  return Math.round(Math.min((opt.maxDelayMs ?? 2600) * night, Math.max(opt.minDelayMs ?? 350, base)))
+}
+
+// 时间语境：让鱼知道「现在几点、该用什么语气」，而不是半夜还元气满满刷长文
+function timeContext() {
+  const d = new Date()
+  const h = d.getHours()
+  const p2 = (n) => String(n).padStart(2, '0')
+  const wd = '日一二三四五六'[d.getDay()]
+  let phase = '深夜'
+  let hint = '牢大可能已经困了，回短一点、轻一点，别长篇大论，别主动安排活儿。'
+  if (h >= 5 && h < 8) { phase = '清晨'; hint = '刚起床，语气轻快些，别一上来塞一堆事。' }
+  else if (h >= 8 && h < 11) { phase = '上午'; hint = '可以正常干活和聊正事。' }
+  else if (h >= 11 && h < 13) { phase = '中午'; hint = '多半在吃饭，回得随意点。' }
+  else if (h >= 13 && h < 18) { phase = '下午'; hint = '正常语气。' }
+  else if (h >= 18 && h < 23) { phase = '晚上'; hint = '放松一点，可以闲聊。' }
+  return `\n（现在是 ${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} 星期${wd} ${p2(h)}:${p2(d.getMinutes())}，${phase}。${hint}）`
 }
 
 const pendingReplies = []
@@ -725,10 +856,34 @@ function enqueueSend(fn) {
   return p
 }
 
-function sendTo(target, segs) {
-  if (target.kind === 'private') return cfg.replyToPrivate ? qqSendPrivateSegments(target.id, segs) : Promise.resolve()
-  if (target.kind === 'group') return cfg.replyToGroup ? qqSendGroupSegments(target.id, segs) : Promise.resolve()
-  return Promise.resolve()
+// 每条入站消息记下 message_id，出站时引用它（像真人右键「回复」）
+const lastInbound = new Map()   // key -> { id, at }
+function rememberInbound(target, msgId) {
+  if (msgId == null) return
+  lastInbound.set(`${target.kind}:${target.id}`, { id: String(msgId), at: Date.now() })
+}
+function quoteSegFor(target, opt) {
+  if (opt?.quote === false) return null
+  if (cfg.chat?.quoteReply === false) return null
+  const e = lastInbound.get(`${target.kind}:${target.id}`)
+  if (!e) return null
+  if (Date.now() - e.at > Number(cfg.chat?.quoteMaxAgeMs ?? 600000)) return null
+  return { type: 'reply', data: { id: e.id } }
+}
+async function sendTo(target, segs, opt = {}) {
+  const q = quoteSegFor(target, opt)
+  const wrapped = q ? [q, ...segs] : segs
+  const doSend = (s) => {
+    if (target.kind === 'private') return cfg.replyToPrivate ? qqSendPrivateSegments(target.id, s) : Promise.resolve()
+    if (target.kind === 'group') return cfg.replyToGroup ? qqSendGroupSegments(target.id, s) : Promise.resolve()
+    return Promise.resolve()
+  }
+  try {
+    return await doSend(wrapped)
+  } catch (e) {
+    if (q) { log('quote reply rejected, fallback without quote:', e.message); return await doSend(segs) }
+    throw e
+  }
 }
 
 async function onDshTurnComplete(rawText) {
@@ -772,19 +927,19 @@ async function deliverReply(target, rawText) {
   for (const b of bubbles) {
     if (!b.trim()) continue
     if (sentAny) await sleep(typingDelay(b, opt))   // 上一句「打字」完再发下一句
-    await sendTo(target, [{ ...textSeg(cfg.replyPrefix && !sentAny ? cfg.replyPrefix + b : b) }])
+    await sendTo(target, [{ ...textSeg(cfg.replyPrefix && !sentAny ? cfg.replyPrefix + b : b) }], { quote: !sentAny })
     sentAny = true
   }
   if (extra.length) {
     if (sentAny) await sleep(500 + Math.random() * 900)
-    await sendTo(target, extra)
+    await sendTo(target, extra, { quote: false })
     sentAny = true
   }
   if (!sentAny) await sendTo(target, [textSeg('（本鱼刚才想说什么忘了…）')])
 }
 
 async function promptDsh(text, target, nick) {
-  const body = cfg.dshPromptPrefix + (nick ? `[${nick}] ` : '') + text + cfg.dshPromptSuffix
+  const body = cfg.dshPromptPrefix + (nick ? `[${nick}] ` : '') + text + cfg.dshPromptSuffix + timeContext()
   // 先入队再请求：否则极快结束的 turn 会先于 push 触发 shift()，导致回复错位到别人
   const entry = { target }
   pendingReplies.push(entry)
@@ -815,9 +970,51 @@ async function promptDsh(text, target, nick) {
     const i = pendingReplies.indexOf(entry)
     if (i >= 0) pendingReplies.splice(i, 1)
     log(`qq → dsh FAILED, dropped (${target.kind}:${target.id}): ${e.message}`)
+    notifyOffline(target)
     throw e
   }
   log(`qq → dsh (${target.kind}:${target.id}) ${text.slice(0, 60).replaceAll('\n', ' ')}…`)
+}
+
+// DSH 不在线时别让牢大发消息后石沉大海：回一句就闭嘴，5 分钟内只提示一次
+let lastOfflineNotice = 0
+function notifyOffline(target) {
+  const now = Date.now()
+  if (now - lastOfflineNotice < 300000) return
+  lastOfflineNotice = now
+  const line = '呜…本鱼脑子（DSH）好像没连上，等它起来再说哈'
+  enqueueSend(() => sendTo(target, [textSeg(line)], { quote: true })).catch((e) => log('offline notice failed:', e.message))
+}
+
+// ── DSH→QQ 主动推送出口 ────────────────────────────────────────────────
+// 本 agent（或任何本地进程）有问题要问牢大时，POST 到 127.0.0.1:59380/send，
+// 桥转成 QQ 消息发给牢大。body：{"userId":123,"text":"…"}（私聊）或
+// {"groupId":456,"text":"…"}（群）或 {"text":"…"}（默认发 qqOwners[0] 私聊）。
+function startOutboxServer() {
+  if (!cfg.outboxPort) return
+  const server = createServer(async (req, res) => {
+    const reply = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)) }
+    if (req.method !== 'POST' || req.url !== '/send') return reply(404, { ok: false, error: 'not found' })
+    let body = ''
+    req.on('data', (c) => { body += c; if (body.length > 1e6) req.destroy() })
+    req.on('end', async () => {
+      try {
+        const j = JSON.parse(body || '{}')
+        const text = String(j.text ?? '').trim()
+        if (!text) return reply(400, { ok: false, error: 'text required' })
+        let target = null
+        if (j.groupId) target = { kind: 'group', id: String(j.groupId) }
+        else if (j.userId) target = { kind: 'private', id: String(j.userId) }
+        else if (cfg.qqOwners?.length) target = { kind: 'private', id: String(cfg.qqOwners[0]) }
+        if (!target) return reply(400, { ok: false, error: 'no target (no qqOwners configured)' })
+        await enqueueSend(() => sendTo(target, [textSeg(text)]))
+        log(`outbox → QQ (${target.kind}:${target.id}): ${text.slice(0, 60)}`)
+        reply(200, { ok: true })
+      } catch (e) { reply(500, { ok: false, error: String(e.message ?? e) }) }
+    })
+  })
+  server.on('error', (e) => log('outbox server error:', e.message))
+  server.listen(cfg.outboxPort, '127.0.0.1', () => log(`outbox listening on 127.0.0.1:${cfg.outboxPort}`))
 }
 
 // ── 启动 ─────────────────────────────────────────────────────────────────
@@ -856,17 +1053,21 @@ async function main() {
   setInterval(() => setCookie(cfg.dshBase), COOKIE_REFRESH_MS)
   if (!cfg.bridgeSessionId || !(await sessionExists(cfg.bridgeSessionId))) {
     log('creating bridge session…')
-    const created = await dshRpc('session/create', { cwd: cfg.bridgeCwd })
+    const created = await dshRpc('session/create', { cwd: cfg.bridgeCwd, agentPreset: cfg.agentPreset })
     cfg.bridgeSessionId = created.sessionId
     const saved = JSON.parse(readFileSync(CONFIG_PATH, 'utf8'))
     saved.bridgeSessionId = cfg.bridgeSessionId
     writeFileSync(CONFIG_PATH, JSON.stringify(saved, null, 2))
     log('bridge session created:', cfg.bridgeSessionId)
   }
+  // 每次启动都重新钉死模型与完全权限（会话可能被外部改动，稳妥起见幂等重设）
+  await applyBridgeModel(cfg.bridgeSessionId)
+  await applyBridgePermission(cfg.bridgeSessionId)
   log('bridge session:', cfg.bridgeSessionId)
   writeStatus({ startedAt: new Date().toISOString(), dsh: cfg.dshBase, session: cfg.bridgeSessionId, onebot: 'connecting' })
   obConnect()
   dshFollow(cfg.bridgeSessionId)
+  startOutboxServer()
   // 保活：连接状态心跳
   for (;;) {
     await sleep(30000)

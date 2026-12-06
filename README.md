@@ -54,7 +54,7 @@
 
     copy bridge\config.example.json bridge\config.json
 
-填 `qqOwners`（允许唤醒机器人的 QQ 号）、`bridgeCwd`（桥接会话工作目录）、`oneBotWs`（一般留默认 `ws://127.0.0.1:3001`），`dshBase` 留空会自动发现 DSH 端口。`chat`（拟人化出站：去 Markdown/HTML、切气泡、模拟打字停顿）、`voice`（语音条，`engine` 填 `sapi` 用 Windows 离线音色 / `edge` 用在线 edge-tts）、`sticker`（表情，`index` 是表情索引 JSON、`mediaDir` 是表情素材目录、`onlyGif` 只收 gif）都有默认值，按需改。
+填 `qqOwners`（允许唤醒机器人的 QQ 号）、`bridgeCwd`（桥接会话工作目录）、`oneBotWs`（一般留默认 `ws://127.0.0.1:3001`），`dshBase` 留空会自动发现 DSH 端口。`chat`（拟人化出站：去 Markdown/HTML、切气泡、模拟打字停顿、`quoteReply` 引用牢大那条消息、`nightSlowdown` 深夜放慢语速、`debounceMs` 连发合并、`ackMs` 慢任务先垫一句）、`voice`（语音条，`engine` 填 `sapi` 用 Windows 离线音色 / `edge` 用在线 edge-tts）、`sticker`（表情，`index` 是表情索引 JSON、`mediaDir` 是表情素材目录、`onlyGif` 只收 gif）都有默认值，按需改。嵌套段是**逐键深合并**的，只写想改的键即可；桥在每个 prompt 尾巴自动附上当前时间与时段语气提示。
 
 ### 3. 无窗口守护（推荐）
 

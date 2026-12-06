@@ -2,6 +2,9 @@
 # 职责：只在「进程缺失」时拉起 LLBot 与 DSH 桥；不做事就什么都不做（不杀 QQ、不弹窗、不刷日志）。
 # 由 wscript run-hidden.vbs 启动 → 全程无控制台窗口。
 $ErrorActionPreference = 'Continue'
+# --renew：由旧实例续命派生时传入，跳过单实例检查（旧实例会自己退出）
+$renew = $args -contains '--renew'
+$renewing = $false   # 本实例正在续命：finally 不许删 pidfile（那是新实例的）
 
 # ── 路径配置 ──
 # 默认值用占位符（不入库、不含本机绝对路径）。部署时复制 scripts/daemon.local.example.ps1
@@ -44,11 +47,18 @@ function PortOpen([int]$port) {
 }
 
 function LlbotProcs($all) {
-    $all | Where-Object { $_.CommandLine -and ($_.CommandLine -like '*llbot-core.js*' -or $_.CommandLine -like '*llbot-manager.js*' -or $_.CommandLine -like '*LuckyLillia*') }
+    # 精确匹配：LuckyLillia.exe 按 exe 名；node 进程按 llbot-core/manager.js。
+    # 排除 powershell 等非组件进程——DSH 的 pwsh 诊断命令含 llbot/LuckyLillia 字样，
+    # 曾按 CommandLine 子串误判「LLBot 已存在」跳过拉起（2026-12-04 踩坑）。
+    $all | Where-Object {
+        $_.Name -eq 'LuckyLillia.exe' -or
+        ($_.Name -eq 'node.exe' -and $_.CommandLine -and ($_.CommandLine -like '*llbot-core.js*' -or $_.CommandLine -like '*llbot-manager.js*'))
+    }
 }
 
 function BridgeProcs($all) {
-    $all | Where-Object { $_.CommandLine -and $_.CommandLine -like '*qfish-link.mjs*' }
+    # 同样排除非 node 进程，防 CommandLine 子串自我命中
+    $all | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -and $_.CommandLine -like '*qfish-link.mjs*' }
 }
 
 function StartLlbot {
@@ -80,12 +90,10 @@ function RestartLlbot {
     L "重启 LLBot（QQ 掉线看门狗）"
     $all = CmdLines
     $victims = $all | Where-Object {
-        $_.CommandLine -and (
-            $_.CommandLine -like '*LuckyLillia*' -or
-            $_.CommandLine -like '*llbot.js*' -or
-            $_.CommandLine -like '*llbot-core.js*' -or
-            $_.CommandLine -like '*llbot-manager.js*'
-        )
+        $_.Name -eq 'LuckyLillia.exe' -or
+        ($_.Name -eq 'node.exe' -and $_.CommandLine -and (
+            $_.CommandLine -like '*llbot-core.js*' -or $_.CommandLine -like '*llbot-manager.js*'
+        ))
     }
     foreach ($v in $victims) { try { Stop-Process -Id $v.ProcessId -Force -ErrorAction SilentlyContinue } catch {} }
     Start-Sleep -Seconds 5
@@ -93,7 +101,7 @@ function RestartLlbot {
 }
 
 # ── 单实例 ──
-if (Test-Path $pidFile) {
+if (-not $renew -and (Test-Path $pidFile)) {
     $old = (Get-Content -LiteralPath $pidFile -Raw).Trim()
     if ($old -match '^\d+$') {
         $p = Get-Process -Id ([int]$old) -ErrorAction SilentlyContinue
@@ -186,20 +194,35 @@ try {
     }
     # 寿命到期：自续命（派生一个脱离父进程的新实例），避免 12 小时后彻底失守
     L "守护到达寿命上限，派生新实例续命"
-    Remove-Item -LiteralPath $pidFile -ErrorAction SilentlyContinue
+    $renewing = $true
     $vbs = Join-Path $repoRoot 'run-hidden.vbs'
     try {
         if (Test-Path $vbs) {
-            Start-Process -FilePath 'wscript.exe' -ArgumentList ('"{0}" "{1}"' -f $vbs, $PSCommandPath) -WindowStyle Hidden
+            Start-Process -FilePath 'wscript.exe' -ArgumentList ('"{0}" "{1}" --renew' -f $vbs, $PSCommandPath) -WindowStyle Hidden
             L "续命：经 run-hidden.vbs 派生新守护"
         } else {
-            Start-Process -FilePath 'powershell.exe' -ArgumentList ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $PSCommandPath) -WindowStyle Hidden
+            Start-Process -FilePath 'powershell.exe' -ArgumentList ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" --renew' -f $PSCommandPath) -WindowStyle Hidden
             L "续命：直接派生新守护（无 vbs）"
         }
+        # 确认新实例真的接管了 pidfile；没接管就让看门狗稍后补拉（旧代码这里留了个竞态坑）
+        Start-Sleep -Seconds 6
+        $np = ''
+        if (Test-Path $pidFile) { $np = (Get-Content -LiteralPath $pidFile -Raw).Trim() }
+        if ($np -match '^\d+$' -and $np -ne [string]$PID) { L "续命成功：新守护 pid=$np" }
+        else { L "续命未确认（pidfile='$np'），看门狗稍后会补拉" }
     } catch {
         L ("续命失败: " + $_.Exception.Message)
     }
-    Start-Sleep -Seconds 3
+    Start-Sleep -Seconds 2
 } finally {
-    Remove-Item -LiteralPath $pidFile -ErrorAction SilentlyContinue
+    # 只删自己的 pidfile：旧实例退出时若不检查，会把刚续命的新实例 pid 删掉 → 看门狗误判守护已死
+    # → 同时跑起两个守护。2026-12-05 21:29 那次续命后 3 分钟被重拉就是这个竞态。
+    if (-not $renewing) {
+        try {
+            if (Test-Path $pidFile) {
+                $mine = (Get-Content -LiteralPath $pidFile -Raw).Trim()
+                if ($mine -eq [string]$PID) { Remove-Item -LiteralPath $pidFile -ErrorAction SilentlyContinue }
+            }
+        } catch {}
+    }
 }
