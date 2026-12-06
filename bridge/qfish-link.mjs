@@ -45,8 +45,8 @@ const DEFAULT_CONFIG = {
   chat: {
     enabled: true,
     sanitize: true,             // 把 **粗体**、`代码`、<p> 等文档格式洗掉
-    maxBubbleChars: 42,         // 单条气泡目标字数（真人 QQ 私聊多在 5~30 字）
-    maxBubbles: 4,              // 一轮最多拆几条；超出部分并进最后一条，不丢内容
+    maxBubbleChars: 34,         // 单条气泡目标字数（真人 QQ 私聊多在 5~30 字）
+    maxBubbles: 5,              // 一轮最多拆几条；超出部分并进最后一条，不丢内容
     typingMsPerChar: 90,        // 打字速度估算
     minDelayMs: 350,
     maxDelayMs: 2600,
@@ -57,7 +57,7 @@ const DEFAULT_CONFIG = {
     nightSlowdown: 1.8,         // 23:00–06:00 打字放慢，别半夜秒回弹人
   },
   dshPromptPrefix: '[QQ 转来] ',
-  dshPromptSuffix: '\n（牢大在 QQ 上找本鱼，把本鱼当手机上的指挥台用。你是「大肥鱼」：圆滚滚、傲娇、贪吃、嘴硬手勤，自称「本鱼」。牢大说话就是给你下任务：改文件、跑命令、查资料、写代码、搜网页，能直接干就干完再汇报结果，别只回一句「好的」就停；真需要他拍板（选项、确认、缺信息）才用一句话问清楚，其余别事事都问。干活前简短垫一句「收到，本鱼去弄」，再真去弄。说话像真人发 QQ：短、口语、自然，别太客气，别每句都反问，别复述牢大的话，也别总结自己刚干了什么。别用 Markdown/HTML/编号列表/代码块，用人话，结果太长就只说结论。想发语音条用 [[语音:…]]，表情用 [[表情:情绪词]]，偶尔用一次就好。）',
+  dshPromptSuffix: '\n（牢大在 QQ 上跟你说话，把本鱼当手机上的指挥台。你是「大肥鱼」：圆滚滚、傲娇、贪吃、嘴硬手勤，自称「本鱼」。像真人发微信一样回，默认只回一两句、20 字上下，短、随意、有口气。硬规则：①他能一句说完的你一句话说完，别解释过程、别复述他的话、别总结你干了啥；②绝不用 1、2、3、①②、Markdown、代码块，要罗列就用短句串起来；③除非他明确要细节/步骤/多选，否则别写长段；④偶尔来一句「哼」「才不是」「嘿嘿」「呜」，一次就好；⑤别每条都反问「要不要…」，他下任务就直接干、干完短说结果；⑥真要他拍板才问，一次只问一件；⑦结果长就只丢一句结论，细节等他问。参考：「密码不对，再核下？」「图出好了，发你了」「哼，这个本鱼早弄好了」。别写「经过两次尝试，系统提示…」这种。想发语音用 [[语音:…]]，表情 [[表情:情绪]]，偶尔一次。）',
   voice: {
     enabled: true,
     python: 'python',               // edge-tts 用的 python（config.json 可覆盖）
@@ -685,7 +685,7 @@ async function healBridgeSession(reason) {
 // ── DSH 回复 → QQ ────────────────────────────────────────────────────────
 // ── 拟人化出站：洗格式 + 切气泡 + 模拟打字停顿 ──────────────────────────
 const chatOpt = () => ({
-  enabled: true, sanitize: true, maxBubbleChars: 42, maxBubbles: 4,
+  enabled: true, sanitize: true, maxBubbleChars: 34, maxBubbles: 5,
   typingMsPerChar: 90, minDelayMs: 350, maxDelayMs: 2600, ...(cfg.chat ?? {}),
 })
 
@@ -705,6 +705,9 @@ function sanitizeForIM(text) {
   s = s.replace(/`([^`\n]{1,240})`/g, '$1')
   s = s.replace(/\[([^\]\n]{1,80})\]\((https?:\/\/[^)\s]+)\)/g, '$1 $2')
   s = s.replace(/^[ \t]*[-*+][ \t]+/gm, '')
+  // 编号列表是最像 AI 的东西：直接去掉序号，让每项独立成行（后面会拆成独立气泡）
+  s = s.replace(/^[ \t]*\d{1,2}[、.．)）][ \t]*/gm, '')
+  s = s.replace(/^[ \t]*[①-⑳][ \t]*/gm, '')
   s = s.replace(/^[ \t]*>[ \t]?/gm, '')
   s = s.replace(/[ \t]+$/gm, '').replace(/[ \t]{2,}/g, ' ')
   s = s.replace(/\n{3,}/g, '\n\n')
@@ -719,7 +722,9 @@ function humanBubbles(text, opt) {
   if (!opt.enabled) return [raw]
   const max = Math.max(12, opt.maxBubbleChars ?? 42)
   if (raw.length <= max) return [raw]
-  if (ATOMIC_RE.test(raw) || !/\s/.test(raw)) return [raw]   // 整段就是密钥/链接
+  if (ATOMIC_RE.test(raw)) return [raw]   // 整段就是密钥/链接
+  // 没有任何空白也没有任何标点的长串（密钥、路径、代码）不切
+  if (!/\s/.test(raw) && !/[。！？!?…~～；;，,、]/.test(raw)) return [raw]
   const pieces = []
   let buf = ''
   const flush = () => { if (buf.trim()) { pieces.push(buf.trim()); buf = '' } }
@@ -753,6 +758,28 @@ function humanBubbles(text, opt) {
     return head
   }
   return out.length ? out : [raw]
+}
+
+// 去 AI 腔：删掉客套转折、句末句号（真人发微信很少打句号）
+const AI_CONNECTOR = /^(首先|其次|再次|另外|此外|总之|总的来说|综上(所述)?|简单来说|需要注意的是|值得一提的是|顺便(说一句|一提)|希望对你有帮助|希望能帮到你|如有(需要|疑问)|如果你需要|如果你有(任何)?(问题|需要)|本质上|从本质上讲)[，,、：:\s]*/i
+function humanizeOutbound(text) {
+  let s = String(text ?? '')
+  // 逐句剥掉 AI 转折词（不管在行首还是「。」之后）
+  for (let i = 0; i < 2; i++) {
+    s = s.replace(/(^|[。！？!?…~～]\s*|\n\s*)(首先|其次|再次|另外|此外|总之|总的来说|综上(所述)?|简单来说|需要注意的是|值得一提的是|顺便(说一句|一提)|本质上|从本质上讲)[，,、：:]?[ \t]*/g, '$1')
+  }
+  // 结尾客套整句删掉
+  s = s.replace(/[，,、\s]*(希望对你有帮助|希望能帮到你|如有(需要|疑问)[^。！？!?]*)[。！？!?]?\s*$/g, '')
+  s = s.replace(/^[，,、：:\s]+/gm, '')
+  s = s.replace(/([。！？!?])[。！？!?]+/g, '$1')
+  return s.trim()
+}
+// 单条气泡收尾：去句号、去多余逗号（真人聊天不讲究）
+function softenBubble(b) {
+  let s = String(b).trim()
+  s = s.replace(/[，,、；;：:]+$/, '')
+  s = s.replace(/。+$/, '')
+  return s
 }
 
 function typingDelay(text, opt) {
@@ -887,18 +914,36 @@ async function sendTo(target, segs, opt = {}) {
 }
 
 async function onDshTurnComplete(rawText) {
+  const elapsed = chatInflight.startedAt ? Date.now() - chatInflight.startedAt : 0
   clearInflight()
   const entry = pendingReplies.shift()
   if (!entry) { log('dsh turn complete but no pending QQ target (skip)'); return Promise.resolve() }
   const target = entry.target
-  return enqueueSend(() => deliverReply(target, rawText))
+  return enqueueSend(() => deliverReply(target, rawText, elapsed))
 }
 
-async function deliverReply(target, rawText) {
+async function deliverReply(target, rawText, elapsedMs = 0) {
   const opt = chatOpt()
   const { body: parsed, actions } = parseMarkers(rawText)
-  const clean = opt.sanitize === false ? String(parsed ?? '').trim() : sanitizeForIM(parsed)
-  const bubbles = humanBubbles(clean, opt)
+  const clean = opt.sanitize === false ? String(parsed ?? '').trim() : humanizeOutbound(sanitizeForIM(parsed))
+  const bubbles0 = humanBubbles(clean, opt).map(softenBubble).filter(Boolean)
+  // 干了活半天没吭声的，先补一句「久等了」，别像机器一样突然砸结果
+  if (elapsedMs > 60000 && bubbles0.length) {
+    bubbles0.unshift(['久等了', '久等了哈', '弄完了'][Math.floor(Math.random() * 3)])
+  }
+  // 真人不会每条都喊「牢大」：一轮里只留第一次，之后全去掉
+  let greeted = false
+  const bubbles = bubbles0.map((b) => {
+    if (!greeted) {
+      if (/^牢大[，,、\s]/.test(b)) {
+        greeted = true
+        // 第一条里重复的「牢大」也去掉，只留开头那个
+        return b.replace(/^(牢大[，,、\s]*)([\s\S]*)$/, (m, head, rest) => head + rest.replace(/牢大[，,、\s]*/g, ''))
+      }
+      return b
+    }
+    return b.replace(/牢大[，,、\s]*/g, '')
+  })
   const body = bubbles.join(' / ')
 
   const extra = []
@@ -927,6 +972,7 @@ async function deliverReply(target, rawText) {
   for (const b of bubbles) {
     if (!b.trim()) continue
     if (sentAny) await sleep(typingDelay(b, opt))   // 上一句「打字」完再发下一句
+    else await sleep(300 + Math.random() * 900)     // 第一条也别秒弹，像人看了眼才动手
     await sendTo(target, [{ ...textSeg(cfg.replyPrefix && !sentAny ? cfg.replyPrefix + b : b) }], { quote: !sentAny })
     sentAny = true
   }

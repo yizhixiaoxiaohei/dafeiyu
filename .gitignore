@@ -26,3 +26,10 @@ bridge.out.log
 
 # 本机守护路径覆盖（含真实绝对路径，绝不入库）
 scripts/daemon.local.ps1
+
+# 桥运行时产物（状态/图片/挂起标记）
+bridge/.bridge-status.json
+bridge/bridge.log.stdout
+bridge/bridge.log.stderr
+bridge/qq-images/
+scripts/.daemon.hang
